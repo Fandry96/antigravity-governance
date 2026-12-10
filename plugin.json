@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-governance",
+  "displayName": "Antigravity Governance",
+  "version": "1.0.0",
+  "description": "Production Antigravity Plugin 1.1.0 governance bundle: 9 deterministic lifecycle hooks, secret gating and redaction, self-accumulating pitfall memory, local GPU hybrid tool router, and offline contract tests.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "K3 Ecosystem",
+    "url": "https://github.com/Fandry96"
+  },
+  "homepage": "https://github.com/Fandry96/antigravity-governance",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Fandry96/antigravity-governance.git"
+  }
+}

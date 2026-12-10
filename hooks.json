@@ -1,0 +1,103 @@
+{
+  "sgl-safety-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_to_file|replace_file_content|multi_replace_file_content|write_file|edit_file|run_workflow|read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/sgl_gate.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "mcp-redirect": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/mcp_redirect.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "skill-open-logger": {
+    "PreToolUse": [
+      {
+        "matcher": "view_file|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/skill_open_logger.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "defensive-memory": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/inject_context.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "tool-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/tool_router.py",
+        "timeout": 8
+      }
+    ]
+  },
+  "secret-prompt-gate": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/secret_gate.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "secret-output-guard": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command|read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/secret_output_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "task-completion-gate": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/post_invocation_gate.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "session-logger": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python scripts/session_log.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

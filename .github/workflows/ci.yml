@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime test deps
+        run: pip install numpy
+      - name: Py-compile all scripts & tests
+        run: python -m compileall -q scripts tests skills
+      - name: Run full offline hook contract suite
+        run: python tests/test_hooks.py
+      - name: Run fast canary replay suite
+        run: python tests/test_hooks.py --canary
+      - name: Run source-grounded claims verifier
+        run: python scripts/verify_claims.py examples/sample.claims.json

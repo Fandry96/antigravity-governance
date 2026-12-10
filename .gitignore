@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.class
+.pytest_cache/
+.env
+.env.*
+*.local
+*.pkl
+*.jsonl
+.agents/logs/
+.agents/state/

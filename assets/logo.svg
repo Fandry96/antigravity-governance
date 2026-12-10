@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <path d="M64 14 L108 32 V62 C108 89 89 107 64 114 C39 107 20 89 20 62 V32 Z" fill="#111827" stroke="#38BDF8" stroke-width="6" stroke-linejoin="round"/>
+  <text x="64" y="74" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="34" font-weight="700" fill="#F8FAFC">K3</text>
+</svg>

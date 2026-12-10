@@ -1,0 +1,31 @@
+{
+  "sources": {
+    "spec": "sample_source.md"
+  },
+  "docs": {
+    "quickref": "sample_doc.md"
+  },
+  "claims": [
+    {
+      "id": "pretooluse-exit0",
+      "source": "spec",
+      "doc": "quickref",
+      "quote": "PreToolUse hooks must exit 0 and return {\"decision\": \"allow\" | \"deny\" | \"ask\" | \"force_ask\"}.",
+      "doc_text": "All PreToolUse gates must exit 0 and return `{\"decision\": \"allow\" | \"deny\" | \"ask\" | \"force_ask\"}`."
+    },
+    {
+      "id": "posttooluse-overwrite",
+      "source": "spec",
+      "doc": "quickref",
+      "quote": "PostToolUse supports string overwriteResult to redact secrets before reaching the model.",
+      "doc_text": "`PostToolUse` supports string `overwriteResult` to redact secrets before reaching the model."
+    }
+  ],
+  "forbid": [
+    {
+      "id": "no-block-decision",
+      "doc": "quickref",
+      "text": "\"decision\": \"block\""
+    }
+  ]
+}

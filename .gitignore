@@ -7,5 +7,6 @@ __pycache__/
 *.local
 *.pkl
 *.jsonl
+!tests/fixtures/*.jsonl
 .agents/logs/
 .agents/state/

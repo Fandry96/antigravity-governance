@@ -108,6 +108,8 @@ TOOL_PATTERNS = {
     "github-mcp-server.list_pull_requests": re.compile(r"\b(list prs?|list pull requests?)\b", re.I),
 }
 
+_URL_RE = re.compile(r"https?://\S+", re.I)
+
 SKILL_PATTERNS = {
     "git-pushing": re.compile(r"\b(git push|pushing commits|push to remote|remote tracking branch|stage and commit)\b", re.I),
     "find-bugs": re.compile(r"^\s*DEEP BUG HUNT:|\b(adversarial security audit|vulnerability scan|attack vector review|bug audit on newly added database code)\b", re.I),
@@ -118,8 +120,35 @@ SKILL_PATTERNS = {
     "mcp-builder": re.compile(r"\b(mcp-builder|create mcp server)\b", re.I),
     "multi-agent-patterns": re.compile(r"\b(multi-agent-patterns|agent topology)\b", re.I),
     "writing-skills": re.compile(r"\b(writing-skills|skill authoring|create a skill|new skill)\b", re.I),
+    "postgresql": re.compile(r"\b(postgres(?:ql)?|rls|row[- ]level security|gin index|brin|pg_stat|timestamptz)\b", re.I),
+    "fastapi-pro": re.compile(r"\b(fastapi|pydantic v2|uvicorn|async sqlalchemy|starlette)\b", re.I),
+    "nextjs-best-practices": re.compile(r"\b(next\.?js|app router|server actions?|next-intl|rsc|isr)\b", re.I),
+    "react-best-practices": re.compile(r"\b(react 19|useeffect|usememo|hydration|re-?renders?|bundle barrel)\b", re.I),
+    "typescript-pro": re.compile(r"\b(typescript|tsconfig|branded types?|mapped types?|variance)\b", re.I),
+    "firebase": re.compile(r"\b(firebase|firestore|app hosting|security rules|firebase auth)\b", re.I),
+    "gcp-cloud-run": re.compile(r"\b(cloud run|gcloud run|artifact registry|pub/sub trigger|cloud run functions?)\b", re.I),
+    "adk-python": re.compile(r"\b(google\.adk|adk 2\.0|llmagent|mcptoolset|toolcontext|sequentialagent)\b", re.I),
+    "frontend-design": re.compile(r"\b(landing page|ui design|design system|typography|hero section|css tokens?)\b", re.I),
+    "powershell-windows": re.compile(r"\b(powershell|pwsh|erroractionpreference|convertto-json|\.ps1)\b", re.I),
+    "deslop": re.compile(r"\b(deslop|ai slop|strip boilerplate|narrating comments)\b", re.I),
+    "create-pr": re.compile(r"\b(create a pr|open a pr|pull request description|gh pr create)\b", re.I),
+    "codebase-design": re.compile(r"\b(deep module|ousterhout|feathers seam|shallow wrapper|interface design)\b", re.I),
+    "dispatching-parallel-agents": re.compile(r"\b(parallel agents?|fan out|concurrent subagents?|unrelated failures)\b", re.I),
 }
 _BM25_CACHE: dict[int, tuple[list[list[str]], dict[str, int], float]] = {}
+
+
+def _strip_urls(text: str) -> str:
+    return re.sub(r"\s+", " ", _URL_RE.sub(" ", text)).strip()
+
+
+def _has_explicit_slash(prompt_no_urls: str, name: str) -> bool:
+    low = name.lower()
+    if re.search(rf"(?:^|\s)/{re.escape(low)}(?:\s|$|[.,!?;:])", prompt_no_urls):
+        return True
+    return low == "plan-writing" and bool(
+        re.search(r"(?:^|\s)/plan(?:\s|$|[.,!?;:])", prompt_no_urls)
+    )
 
 
 def _stem(w: str) -> str:
@@ -246,16 +275,28 @@ def embed(text: str, api_key: str = "", timeout: float = EMBED_TIMEOUT):
     import numpy as np
 
     if _is_loopback_embed_url(EMBED_URL):
+        timeouts = [1.5, 2.0] if timeout == EMBED_TIMEOUT else [timeout]
         body = json.dumps({"model": MODEL, "input": f"task: search result | query: {text}"}).encode("utf-8")
-        req = urllib.request.Request(
-            EMBED_URL,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        values = payload["data"][0]["embedding"]
+        last_exc: Exception | None = None
+        values = None
+        for idx, t in enumerate(timeouts):
+            req = urllib.request.Request(
+                EMBED_URL,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=t) as resp:
+                    values = json.loads(resp.read().decode("utf-8"))["data"][0]["embedding"]
+                break
+            except (urllib.error.URLError, TimeoutError, ConnectionResetError, OSError) as exc:
+                last_exc = exc
+                if idx + 1 < len(timeouts):
+                    time.sleep(0.15)
+        if values is None:
+            assert last_exc is not None
+            raise last_exc
     else:
         timeouts = [2.5, 3.0] if timeout == EMBED_TIMEOUT else [timeout]
         body = json.dumps({"model": MODEL, "content": {"parts": [{"text": text}]}}).encode("utf-8")
@@ -317,10 +358,11 @@ def score_cards(prompt: str, q_vec, keys: list[str], meta: dict, matrix, cue_boo
     scores = (matrix @ q_vec).astype(np.float32).copy()
     p_clean = prompt.strip()
     p_low = p_clean.lower()
+    p_no_url = _strip_urls(p_low)
     if cue_boost > 0:
         for i, k in enumerate(keys):
             cue = meta[k].get("cue")
-            if cue and re.search(cue, p_low):
+            if cue and re.search(cue, p_no_url):
                 scores[i] += cue_boost
 
     n_cards = len(keys)
@@ -328,14 +370,11 @@ def score_cards(prompt: str, q_vec, keys: list[str], meta: dict, matrix, cue_boo
         return scores
 
     is_subagent = bool(re.search(r"^\s*(You are (the )?|Your identity:|You are a )\w+", prompt, re.I))
-    bm25_scores = _compute_bm25_scores(prompt, keys, meta)
+    bm25_scores = _compute_bm25_scores(p_no_url, keys, meta)
 
-    # 1. Fast-path: Direct slash command invocations get direct boost
+    # 1. Fast-path: Direct word-boundary slash invocations get direct boost (ignoring URLs)
     for i, k in enumerate(keys):
-        name = meta[k]["name"]
-        if f"/{name}".lower() in p_low:
-            scores[i] = max(scores[i], 0.95)
-        elif name == "plan-writing" and "/plan" in p_low:
+        if _has_explicit_slash(p_no_url, meta[k]["name"]):
             scores[i] = max(scores[i], 0.95)
 
     # 2. BM25 lexical signal (gated on minimum dense similarity) + targeted intent patterns
@@ -351,17 +390,17 @@ def score_cards(prompt: str, q_vec, keys: list[str], meta: dict, matrix, cue_boo
 
         if kind == "mcp":
             pat = TOOL_PATTERNS.get(name)
-            has_pat = bool(pat and pat.search(p_low))
-            if not is_subagent and name.startswith("graphify.") and "graphify" in p_low:
+            has_pat = bool(pat and pat.search(p_no_url))
+            if not is_subagent and name.startswith("graphify.") and "graphify" in p_no_url:
                 has_pat = True
 
-            min_thr = 0.45 if (has_pat and re.search(r"(\.pdf\b|\.docx\b|blood count|cbc with differential)", p_low)) else 0.52
+            min_thr = 0.45 if (has_pat and re.search(r"(\.pdf\b|\.docx\b|blood count|cbc with differential)", p_no_url)) else 0.52
             if has_pat and sc >= min_thr:
                 scores[i] += 0.18
         elif kind == "skill":
             pat = SKILL_PATTERNS.get(name)
-            has_pat = bool(pat and pat.search(p_low))
-            min_thr = 0.50 if (has_pat and "research jobs" in p_low) else 0.54
+            has_pat = bool(pat and pat.search(p_no_url))
+            min_thr = 0.50 if (has_pat and "research jobs" in p_no_url) else 0.54
             if is_subagent:
                 if has_pat and sc >= 0.56:
                     scores[i] += 0.18
@@ -371,6 +410,40 @@ def score_cards(prompt: str, q_vec, keys: list[str], meta: dict, matrix, cue_boo
                 if has_pat and sc >= min_thr:
                     scores[i] += 0.18
 
+    return scores
+
+
+def score_cards_lexical_only(prompt: str, keys: list[str], meta: dict):
+    """Deterministic fallback scoring when loopback embedding is unavailable."""
+    import numpy as np
+
+    scores = np.zeros(len(keys), dtype=np.float32)
+    p_no_url = _strip_urls(prompt.strip().lower())
+    if not p_no_url or not keys:
+        return scores
+
+    is_subagent = bool(re.search(r"^\s*(You are (the )?|Your identity:|You are a )\w+", prompt, re.I))
+    bm25_scores = _compute_bm25_scores(p_no_url, keys, meta)
+
+    for i, k in enumerate(keys):
+        m = meta[k]
+        name = m["name"]
+        kind = m["kind"]
+        if _has_explicit_slash(p_no_url, name):
+            scores[i] = 0.95
+            continue
+        if is_subagent:
+            continue
+        if kind == "mcp":
+            pat = TOOL_PATTERNS.get(name)
+            if (pat and pat.search(p_no_url)) or (name.startswith("graphify.") and "graphify" in p_no_url):
+                scores[i] = 0.82
+        elif kind == "skill":
+            pat = SKILL_PATTERNS.get(name)
+            if pat and pat.search(p_no_url):
+                scores[i] = 0.82
+        if len(keys) >= 20 and bm25_scores[i] >= 0.65:
+            scores[i] = max(float(scores[i]), 0.79)
     return scores
 
 
@@ -411,7 +484,10 @@ def render(picks: dict, meta: dict, max_chars: int = MAX_CHARS) -> str:
         m = meta[k]
         purpose = m.get("purpose", "")[:80]
         lines.append(f"- {m['name']} ({s:.2f}) {purpose}: {m['call']}")
-    skills = [f"{meta[k]['name']} ({s:.2f}) -> read_file {meta[k]['call']}" for k, s in picks.get("skill", [])]
+    skills = [
+        f"{meta[k]['name']}{' [archived]' if meta[k].get('archived') else ''} ({s:.2f}) -> read_file {meta[k]['call']}"
+        for k, s in picks.get("skill", [])
+    ]
     if skills:
         lines.append("Skills: " + "; ".join(skills))
     while len("\n".join(lines)) > max_chars and len(lines) > 2:
@@ -488,19 +564,30 @@ def run(payload: dict) -> dict:
     try:
         with open(ROUTER_FILE, "rb") as f:
             router = pickle.load(f)
-        q = embed(prompt[:PROMPT_CAP], api_key)
     except Exception as exc:
-        log_hook_error("tool_router", exc, "embed_or_load_router")
+        log_hook_error("tool_router", exc, "load_router")
         return done(f"error:{type(exc).__name__}")
-    scores = score_cards(prompt, q, router["keys"], router["meta"], router["matrix"])
+    degraded = False
+    try:
+        q = embed(prompt[:PROMPT_CAP], api_key)
+        scores = score_cards(prompt, q, router["keys"], router["meta"], router["matrix"])
+    except Exception as exc:
+        if _is_loopback_embed_url(EMBED_URL):
+            degraded = True
+            scores = score_cards_lexical_only(prompt, router["keys"], router["meta"])
+        else:
+            log_hook_error("tool_router", exc, "embed_router")
+            return done(f"error:{type(exc).__name__}")
     picks = select(router["keys"], router["meta"], scores)
     suggested = [[k, round(s, 3)] for kind in ("mcp", "skill") for k, s in picks.get(kind, [])]
     if not suggested:
         best = float(scores.max()) if len(scores) else 0.0
-        return done("below_threshold", best=round(best, 3))
+        status = "degraded:bm25_below_threshold" if degraded else "below_threshold"
+        return done(status, best=round(best, 3))
     if MODE == "probe":
-        return done("probe", suggested=suggested)
-    return done("injected", {"injectSteps": [{"systemMessage": {"systemMessage": render(picks, router["meta"])}}]}, suggested=suggested)
+        return done("degraded:bm25_probe" if degraded else "probe", suggested=suggested)
+    status = "degraded:bm25_only" if degraded else "injected"
+    return done(status, {"injectSteps": [{"systemMessage": {"systemMessage": render(picks, router["meta"])}}]}, suggested=suggested)
 
 
 def main() -> None:

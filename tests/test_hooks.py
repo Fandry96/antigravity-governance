@@ -314,6 +314,69 @@ def test_tool_router_and_telemetry() -> None:
             test("mcp_redirect suggests ops_check_ports on Get-NetTCPConnection", redir.get("decision") == "allow" and "ops_check_ports" in redir.get("reason", ""))
             sk = evaluate_skill_open({"toolCall": {"name": "read_file", "args": {"Path": "skills/pitfall-log/SKILL.md"}}}, log_file=Path(tmp) / "skills.jsonl")
             test("skill_open_logger allows SKILL.md read", sk == {"decision": "allow"})
+
+            import pickle
+            sk_meta = {
+                f"mcp:m{idx}.t{idx}::main": {
+                    "kind": "mcp", "server": f"m{idx}", "name": f"m{idx}.t{idx}",
+                    "purpose": f"helper {idx}", "text": f"helper {idx}", "call": "call_mcp_tool {}",
+                }
+                for idx in range(20)
+            }
+            sk_meta["skill:why::main"] = {
+                "kind": "skill", "name": "why", "server": "",
+                "purpose": "Investigate code intent", "text": "why git blame intent",
+                "call": ".agent/skills/_archived/why/SKILL.md", "archived": True,
+            }
+            sk_meta["skill:plan-writing::main"] = {
+                "kind": "skill", "name": "plan-writing", "server": "",
+                "purpose": "Implementation plan", "text": "implementation plan",
+                "call": ".agent/skills/plan-writing/SKILL.md", "archived": False,
+            }
+            sk_meta["skill:postgresql::main"] = {
+                "kind": "skill", "name": "postgresql", "server": "",
+                "purpose": "PostgreSQL schemas and RLS", "text": "postgresql rls row level security gin index",
+                "call": ".agent/skills/_archived/postgresql/SKILL.md", "archived": True,
+            }
+            sk_keys = list(sk_meta)
+            zero_mat = np.zeros((len(sk_keys), tr.DIM), dtype=np.float32)
+            q_zero = np.zeros(tr.DIM, dtype=np.float32)
+            why_idx = sk_keys.index("skill:why::main")
+            sc_url = tr.score_cards(
+                "https://example.com/posts/why_loading_90_skills/",
+                q_zero, sk_keys, sk_meta, zero_mat,
+            )
+            test("URL /why_ slug does NOT boost skill:why", float(sc_url[why_idx]) < tr.SKILL_FLOOR)
+            sc_slash = tr.score_cards("/why did this build fail", q_zero, sk_keys, sk_meta, zero_mat)
+            test("Explicit /why slash boosts skill:why >= 0.95", float(sc_slash[why_idx]) >= 0.949)
+
+            eq_scores = np.zeros(len(sk_keys), dtype=np.float32)
+            eq_scores[sk_keys.index("skill:plan-writing::main")] = 0.89
+            eq_scores[sk_keys.index("skill:postgresql::main")] = 0.88
+            eq_picks = tr.select(sk_keys, sk_meta, eq_scores)
+            rendered = tr.render(eq_picks, sk_meta)
+            test("Active and archived skills compete equally and [archived] tag renders cleanly",
+                 "postgresql [archived]" in rendered and "plan-writing [archived]" not in rendered)
+
+            with mock.patch.object(tr.urllib.request, "urlopen", side_effect=[ConnectionResetError("reset"), fake_resp]):
+                with mock.patch.object(tr.time, "sleep"):
+                    q_retried = tr.embed("retry test")
+            test("Loopback embed() retries once on ConnectionResetError", abs(float(np.linalg.norm(q_retried)) - 1.0) < 1e-4)
+
+            fb_pkl = Path(tmp) / "fallback_router.pkl"
+            with fb_pkl.open("wb") as fh:
+                pickle.dump({"keys": sk_keys, "meta": sk_meta, "matrix": zero_mat}, fh)
+            tr.ROUTER_FILE = fb_pkl
+            with mock.patch.object(tr.urllib.request, "urlopen", side_effect=ConnectionResetError("down")):
+                with mock.patch.object(tr.time, "sleep"):
+                    fb_out = tr.run({
+                        "invocationNum": 0, "conversationId": "c-fb", "rootConversationId": "c-fb",
+                        "lastUserInput": "Write a postgresql row level security policy with GIN indexes",
+                    })
+            fb_rec = json.loads(sub_log.read_text(encoding="utf-8").splitlines()[-1])
+            test("Loopback embed failure degrades to bm25_only and routes postgresql [archived]",
+                 fb_rec.get("status") == "degraded:bm25_only"
+                 and "postgresql [archived]" in fb_out["injectSteps"][0]["systemMessage"]["systemMessage"])
         finally:
             tr._get_log_path, tr.embed, tr.ROUTER_FILE = orig_log, orig_embed, orig_router
 

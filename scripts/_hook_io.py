@@ -81,18 +81,18 @@ def get_plugin_root() -> Path:
     return Path(env_root) if env_root else _CURR.parents[1]
 
 
-def get_plugin_data(repo_root: Path | None = None) -> Path:
+def get_plugin_data(repo_root: Path | str | None = None) -> Path:
     """Returns PLUGIN_DATA set by agy v1.5.3+ plugin runner, falling back to .agents/state."""
     env_data = os.environ.get("PLUGIN_DATA", "").strip()
     if env_data:
         return Path(env_data)
-    base = repo_root if repo_root is not None else REPO_ROOT
+    base = Path(repo_root) if repo_root is not None else REPO_ROOT
     return base / ".agents" / "state"
 
 
-def get_plugin_state_dir(repo_root: Path | None = None) -> Path:
+def get_plugin_state_dir(repo_root: Path | str | None = None) -> Path:
     """Returns .agents/state when inside a K3 .agents workspace, else PLUGIN_DATA (agy v1.5.3+)."""
-    base = repo_root if repo_root is not None else REPO_ROOT
+    base = Path(repo_root) if repo_root is not None else REPO_ROOT
     if (base / ".agents").exists():
         return base / ".agents" / "state"
     env_data = os.environ.get("PLUGIN_DATA", "").strip()
@@ -101,9 +101,9 @@ def get_plugin_state_dir(repo_root: Path | None = None) -> Path:
     return base / ".agents" / "state"
 
 
-def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
+def get_plugin_log_dir(repo_root: Path | str | None = None) -> Path:
     """Returns .agents/logs when inside a K3 .agents workspace, else PLUGIN_DATA/logs (agy v1.5.3+)."""
-    base = repo_root if repo_root is not None else REPO_ROOT
+    base = Path(repo_root) if repo_root is not None else REPO_ROOT
     if (base / ".agents").exists():
         return base / ".agents" / "logs"
     env_data = os.environ.get("PLUGIN_DATA", "").strip()
@@ -121,11 +121,11 @@ def get_error_log_path() -> Path:
     return DEFAULT_ERROR_LOG
 
 
-def get_heartbeat_path(repo_root: Path | None = None) -> Path:
+def get_heartbeat_path(repo_root: Path | str | None = None) -> Path:
     override = os.environ.get("K3_HEARTBEAT_PATH")
     if override:
         return Path(override)
-    base = repo_root if repo_root is not None else REPO_ROOT
+    base = Path(repo_root) if repo_root is not None else REPO_ROOT
     if repo_root is None and not (base / ".agents").exists() and os.environ.get("PLUGIN_DATA", "").strip():
         return Path(os.environ["PLUGIN_DATA"].strip()) / "hook_heartbeat.json"
     return base / ".agents" / "state" / "hook_heartbeat.json"
@@ -162,14 +162,29 @@ def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
         pass
 
 
+def _validate_file_path(raw: Path | str, *, require_json_or_dir: bool = False) -> Path:
+    """Validate that `raw` is a concrete file path, rejecting empty/dot/key-like inputs."""
+    if not isinstance(raw, (Path, str)):
+        raise ValueError(f"Expected Path or str, got {type(raw).__name__}")
+    if isinstance(raw, str) and not raw.strip():
+        raise ValueError("Expected non-empty file path")
+    p = Path(raw)
+    if not p.name or p.name in (".", ".."):
+        raise ValueError(f"Invalid file path: {raw!r}")
+    if require_json_or_dir and len(p.parts) <= 1 and p.suffix.lower() != ".json":
+        raise ValueError(f"hb_path must be a file path, got key-like value: {raw!r}")
+    return p
+
+
 @contextlib.contextmanager
-def heartbeat_lock(hb_path: Path, max_retries: int = 60, retry_delay: float = 0.004) -> Iterator[bool]:
+def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: float = 0.004) -> Iterator[bool]:
     """
     In-process (threading.Lock) + cross-process (msvcrt.locking / fcntl.flock) advisory
     lock using a companion .lock file so concurrent hook threads and processes serialize
     read-modify-write access to hook_heartbeat.json without PermissionError races.
     """
-    lock_path = hb_path.with_suffix(".lock")
+    hb_path = _validate_file_path(hb_path)
+    lock_path = hb_path.with_name(f"{hb_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with _THREAD_HEARTBEAT_LOCK:
         fh = None
@@ -217,10 +232,11 @@ def heartbeat_lock(hb_path: Path, max_retries: int = 60, retry_delay: float = 0.
                     pass
 
 
-def _atomic_write_text(path: Path, payload: str) -> None:
+def _atomic_write_text(path: Path | str, payload: str) -> None:
     """PID+TID-safe atomic text write with Windows PermissionError retry."""
+    path = _validate_file_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(payload, encoding="utf-8")
     replaced = False
     for _ in range(5):
@@ -237,8 +253,9 @@ def _atomic_write_text(path: Path, payload: str) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def atomic_write_json(path: Path, data: dict) -> None:
+def atomic_write_json(path: Path | str, data: dict) -> None:
     """PID+TID-safe atomic JSON write with Windows PermissionError retry."""
+    path = Path(path)
     payload = json.dumps(data, indent=2, ensure_ascii=False)
     _atomic_write_text(path, payload)
     try:
@@ -249,12 +266,13 @@ def atomic_write_json(path: Path, data: dict) -> None:
         pass
 
 
-def _read_heartbeat_file(hb_path: Path, strict: bool = False) -> dict | None:
+def _read_heartbeat_file(hb_path: Path | str, strict: bool = False) -> dict | None:
     """
     Reads hook_heartbeat.json with transient retry.
     When strict=True and the file exists on disk but cannot be read/parsed,
     returns None so callers never clobber an existing heartbeat file with {}.
     """
+    hb_path = Path(hb_path)
     if not hb_path.is_file():
         return {}
     last_exc: Exception | None = None
@@ -273,14 +291,14 @@ def _read_heartbeat_file(hb_path: Path, strict: bool = False) -> dict | None:
     return None if strict else {}
 
 
-def load_heartbeat(repo_root: Path | None = None) -> dict:
+def load_heartbeat(repo_root: Path | str | None = None) -> dict:
     hb_path = get_heartbeat_path(repo_root)
     res = _read_heartbeat_file(hb_path, strict=False)
     return res if isinstance(res, dict) else {}
 
 
 def merge_heartbeat_fields(
-    hb_path: Path,
+    hb_path: Path | str,
     updates: dict,
     defaults: dict | None = None,
     max_retries: int = 60,
@@ -290,6 +308,7 @@ def merge_heartbeat_fields(
     without losing concurrent per-hook counter or canary updates.
     """
     try:
+        hb_path = _validate_file_path(hb_path, require_json_or_dir=True)
         with heartbeat_lock(hb_path, max_retries=max_retries) as acquired:
             if not acquired and hb_path.is_file():
                 return load_heartbeat()
@@ -310,7 +329,7 @@ def merge_heartbeat_fields(
 def record_heartbeat(
     hook_name: str,
     event: str,
-    repo_root: Path | None = None,
+    repo_root: Path | str | None = None,
     is_turn0: bool = False,
     extra_top_level: dict | None = None,
 ) -> dict:

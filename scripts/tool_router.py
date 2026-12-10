@@ -283,7 +283,7 @@ def embed(text: str, api_key: str = "", timeout: float = EMBED_TIMEOUT):
             req = urllib.request.Request(
                 EMBED_URL,
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Connection": "close"},
                 method="POST",
             )
             try:

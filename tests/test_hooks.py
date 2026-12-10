@@ -41,6 +41,7 @@ from _hook_io import (  # noqa: E402
     atomic_write_json,
     extract_command_exit_code,
     find_unknown_tool_names,
+    heartbeat_lock,
     is_subagent_transcript,
     merge_heartbeat_fields,
     parse_hook_stdin,
@@ -255,6 +256,68 @@ def test_memory_completion_and_stop(is_canary: bool) -> None:
             test("extract_command_exit_code ignores numbered read_file lines", extract_command_exit_code("12: Command exited with code 0.") is None)
             test("extract_command_exit_code parses agy CLI exit code", extract_command_exit_code("The command exited with code 1.") == 1)
             test("find_unknown_tool_names accepts 'finish' and ignores mcp_*", find_unknown_tool_names([{"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "finish", "args": {}}, {"name": "mcp_demo_tool", "args": {}}]}]) == [])
+
+            # Recovered transient WinError 10054 suppressed once later healthy tool_router entry exists
+            recov_err = ws / "recov_hook_errors.jsonl"
+            recov_tr = ws / "recov_router.jsonl"
+            t_err = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)).isoformat(timespec="seconds")
+            t_ok = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+            recov_err.write_text(
+                json.dumps({"ts": t_err, "hook": "tool_router", "error": "ConnectionResetError: [WinError 10054] An existing connection was forcibly closed by the remote host"}) + "\n",
+                encoding="utf-8",
+            )
+            recov_tr.write_text(json.dumps({"ts": t_ok, "status": "below_threshold"}) + "\n", encoding="utf-8")
+            orig_el, orig_rl = os.environ.get("K3_HOOK_ERROR_LOG"), os.environ.get("K3_ROUTER_LOG_PATH")
+            try:
+                os.environ["K3_HOOK_ERROR_LOG"] = str(recov_err)
+                os.environ["K3_ROUTER_LOG_PATH"] = str(recov_tr)
+                inj_rec = generate_injection({"invocationNum": 0, "workspacePaths": [str(ws)]})
+                msg_rec = ((inj_rec.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("systemMessage", "")
+                test("Recovered WinError 10054 suppressed from [K3 HOOK ERROR ALERT]", "[K3 HOOK ERROR ALERT]" not in msg_rec, msg_rec)
+            finally:
+                if orig_el is None:
+                    os.environ.pop("K3_HOOK_ERROR_LOG", None)
+                else:
+                    os.environ["K3_HOOK_ERROR_LOG"] = orig_el
+                if orig_rl is None:
+                    os.environ.pop("K3_ROUTER_LOG_PATH", None)
+                else:
+                    os.environ["K3_ROUTER_LOG_PATH"] = orig_rl
+
+            # _hook_io path guard & distinct .lock file regression
+            cwd_guard = ws / "cwd_guard"
+            cwd_guard.mkdir(parents=True, exist_ok=True)
+            prev_cwd = Path.cwd()
+            guard_err = ws / "guard_err.jsonl"
+            orig_ge = os.environ.get("K3_HOOK_ERROR_LOG")
+            try:
+                os.chdir(cwd_guard)
+                os.environ["K3_HOOK_ERROR_LOG"] = str(guard_err)
+                bad = [merge_heartbeat_fields(t, {"names": ["x"]}) for t in ("tool_name_drift", "canary.ok", "hooks.tool_router", Path("tool_name_drift"), Path(""), "")]
+                test("merge_heartbeat_fields rejects dotted/bare/empty paths without CWD files", all(r == {} for r in bad) and list(cwd_guard.iterdir()) == [])
+            finally:
+                os.chdir(prev_cwd)
+                if orig_ge is None:
+                    os.environ.pop("K3_HOOK_ERROR_LOG", None)
+                else:
+                    os.environ["K3_HOOK_ERROR_LOG"] = orig_ge
+
+            lock_dir = ws / "locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            with heartbeat_lock(lock_dir / "foo.json") as l1:
+                pass
+            with heartbeat_lock(lock_dir / "foo.txt") as l2:
+                pass
+            empty_err = False
+            try:
+                with heartbeat_lock(Path("")):
+                    pass
+            except ValueError:
+                empty_err = True
+            test(
+                "heartbeat_lock separates foo.json.lock vs foo.txt.lock and rejects Path('')",
+                l1 and l2 and (lock_dir / "foo.json.lock").is_file() and (lock_dir / "foo.txt.lock").is_file() and not (lock_dir / "foo.lock").exists() and empty_err,
+            )
         finally:
             if orig_hb is None:
                 os.environ.pop("K3_HEARTBEAT_PATH", None)
@@ -307,15 +370,20 @@ def test_tool_router_and_telemetry() -> None:
             with mock.patch.object(tr.urllib.request, "urlopen", return_value=fake_resp) as m_open:
                 tr.embed = orig_embed
                 vec = tr.embed("hello world")
-                sent = json.loads(m_open.call_args.args[0].data.decode("utf-8"))
-            test("Loopback embed() normalizes 768d vector", sent.get("input") == "task: search result | query: hello world" and abs(float(np.linalg.norm(vec)) - 1.0) < 1e-4)
+                sent_req = m_open.call_args.args[0]
+                sent = json.loads(sent_req.data.decode("utf-8"))
+            test(
+                "Loopback embed() normalizes 768d vector and sends Connection: close",
+                sent.get("input") == "task: search result | query: hello world"
+                and sent_req.get_header("Connection") == "close"
+                and abs(float(np.linalg.norm(vec)) - 1.0) < 1e-4,
+            )
 
             redir = evaluate_redirect({"toolCall": {"name": "run_command", "args": {"CommandLine": "Get-NetTCPConnection -LocalPort 8080"}}}, log_file=Path(tmp) / "redir.jsonl")
             test("mcp_redirect suggests ops_check_ports on Get-NetTCPConnection", redir.get("decision") == "allow" and "ops_check_ports" in redir.get("reason", ""))
             sk = evaluate_skill_open({"toolCall": {"name": "read_file", "args": {"Path": "skills/pitfall-log/SKILL.md"}}}, log_file=Path(tmp) / "skills.jsonl")
             test("skill_open_logger allows SKILL.md read", sk == {"decision": "allow"})
 
-            import pickle
             sk_meta = {
                 f"mcp:m{idx}.t{idx}::main": {
                     "kind": "mcp", "server": f"m{idx}", "name": f"m{idx}.t{idx}",
@@ -358,10 +426,10 @@ def test_tool_router_and_telemetry() -> None:
             test("Active and archived skills compete equally and [archived] tag renders cleanly",
                  "postgresql [archived]" in rendered and "plan-writing [archived]" not in rendered)
 
-            with mock.patch.object(tr.urllib.request, "urlopen", side_effect=[ConnectionResetError("reset"), fake_resp]):
+            with mock.patch.object(tr.urllib.request, "urlopen", side_effect=[ConnectionResetError("reset"), fake_resp]) as m_ret:
                 with mock.patch.object(tr.time, "sleep"):
                     q_retried = tr.embed("retry test")
-            test("Loopback embed() retries once on ConnectionResetError", abs(float(np.linalg.norm(q_retried)) - 1.0) < 1e-4)
+            test("Loopback embed() retries once on ConnectionResetError", m_ret.call_count == 2 and abs(float(np.linalg.norm(q_retried)) - 1.0) < 1e-4)
 
             fb_pkl = Path(tmp) / "fallback_router.pkl"
             with fb_pkl.open("wb") as fh:

@@ -305,7 +305,17 @@ def _consume_prose_lint_findings(repo_root: Path, workspace_paths: list[str]) ->
     return ("\n\n".join(messages) + "\n\n") if messages else ""
 
 
-_TRANSIENT_ERR_MARKERS = ("URLError", "TimeoutError", "timed out", "SSLError", "RemoteDisconnected")
+_TRANSIENT_ERR_MARKERS = (
+    "URLError",
+    "TimeoutError",
+    "timed out",
+    "SSLError",
+    "RemoteDisconnected",
+    "ConnectionResetError",
+    "WinError 10054",
+    "ConnectionRefusedError",
+    "ConnectionAbortedError",
+)
 
 
 def _parse_utc_ts(ts_str: str) -> datetime | None:

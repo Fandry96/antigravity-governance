@@ -484,6 +484,36 @@ def transcript_has_structured_exit_codes(steps: list) -> bool:
     return any(step_exit_code(s, structured_transcript=True) is not None for s in (steps or []))
 
 
+def verify_parallel_result_order(steps: list) -> tuple[int, list[str]]:
+    """
+    Verifies that mixed parallel tool batches containing `run_command` return GENERIC
+    results in the same positional order as `PLANNER_RESPONSE.tool_calls`.
+    Returns (checked_batch_count, violation_messages).
+    """
+    checked = 0
+    violations: list[str] = []
+    if not isinstance(steps, list):
+        return checked, violations
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict) or step.get("type") != "PLANNER_RESPONSE":
+            continue
+        names = [n for n, _ in _iter_step_tool_calls(step)]
+        if len(names) < 2 or "run_command" not in names or len(set(names)) < 2:
+            continue
+        res = steps[i + 1 : i + 1 + len(names)]
+        if len(res) != len(names) or not all(isinstance(g, dict) and g.get("type") == "GENERIC" for g in res):
+            continue
+        call_pos = [k for k, n in enumerate(names) if n == "run_command"]
+        res_pos = [k for k, g in enumerate(res) if step_exit_code(g, structured_transcript=True) is not None]
+        if len(res_pos) == len(call_pos):
+            checked += 1
+            if call_pos != res_pos:
+                violations.append(
+                    f"step {step.get('step_index', i)}: run_command call_pos={call_pos} != exit_code res_pos={res_pos} (tools={names})"
+                )
+    return checked, violations
+
+
 # Empirical baseline: every tool name seen across 536 local transcripts
 # (2026-10-25). An unseen name in a live transcript means the runtime changed.
 KNOWN_TOOL_NAMES = frozenset({
@@ -651,6 +681,7 @@ __all__ = [
     "check_hook_staleness",
     "extract_command_exit_code",
     "transcript_has_structured_exit_codes",
+    "verify_parallel_result_order",
     "step_exit_code",
     "find_unknown_tool_names",
     "is_subagent_transcript",

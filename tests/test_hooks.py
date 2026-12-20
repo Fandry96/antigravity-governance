@@ -47,6 +47,7 @@ from _hook_io import (  # noqa: E402
     parse_hook_stdin,
     step_exit_code,
     transcript_has_structured_exit_codes,
+    verify_parallel_result_order,
 )
 from inject_context import generate_injection  # noqa: E402
 from mcp_redirect import evaluate_redirect  # noqa: E402
@@ -445,6 +446,71 @@ def test_memory_completion_and_stop(is_canary: bool) -> None:
                 and step_exit_code({"toolResult": "raw-string", "content": "Command exited with code -2."}, structured_transcript=False) == -2
                 and transcript_has_structured_exit_codes([{"exit_code": ""}, {"exit_code": False}, {"toolResult": "str"}]) is False
                 and transcript_has_structured_exit_codes([{"exit_code": "0"}]) is True,
+            )
+
+            # Live-schema v1.6.1 structured fixture replay, parallel order canary & log rotation
+            v161_fixture = FIXTURES_DIR / "transcript_sample_v161_structured.jsonl"
+            v161_lines = v161_fixture.read_text(encoding="utf-8").splitlines()
+            v161_fail = ws / "v161_fixture_fail.jsonl"
+            v161_fail.write_text("\n".join(v161_lines[:6]) + "\n", encoding="utf-8")
+            v161_steps = [json.loads(ln) for ln in v161_lines if ln.strip()]
+            _, blk_v161_fail = _evaluate_edit_to_test_gate(
+                {"transcriptPath": str(v161_fail), "conversationId": "v161-fx-fail"},
+                ws_root=ws, ack_file=ws / "ack_v161_fail.json",
+            )
+            _, blk_v161_pass = _evaluate_edit_to_test_gate(
+                {"transcriptPath": str(v161_fixture), "conversationId": "v161-fx-pass"},
+                ws_root=ws, ack_file=ws / "ack_v161_pass.json",
+            )
+            fx_err_log = ws / "fx_tool_step_errors.jsonl"
+            fx_seen = ws / "fx_tool_errors_seen.json"
+            saved_fx = {k: os.environ.get(k) for k in ("K3_TOOL_STEP_ERROR_LOG", "K3_TOOL_ERRORS_SEEN_PATH", "K3_MAX_TOOL_STEP_ERROR_LINES")}
+            try:
+                os.environ["K3_TOOL_STEP_ERROR_LOG"] = str(fx_err_log)
+                os.environ["K3_TOOL_ERRORS_SEEN_PATH"] = str(fx_seen)
+                _track_last_tool_step_error({"conversationId": "v161-fx-f07-fail", "transcriptPath": str(v161_fail)})
+                _track_last_tool_step_error({"conversationId": "v161-fx-f07-pass", "transcriptPath": str(v161_fixture)})
+                fx_logged = [json.loads(ln) for ln in fx_err_log.read_text(encoding="utf-8").splitlines() if ln.strip()] if fx_err_log.exists() else []
+                test(
+                    "Audit R1k: v1.6.1 structured fixture replay blocks exit-1, allows exit-0, and F-07 ignores trailing read_file",
+                    blk_v161_fail is True and blk_v161_pass is False and len(fx_logged) == 1 and fx_logged[0].get("exit_code") == 1,
+                    f"blk_fail={blk_v161_fail} blk_pass={blk_v161_pass} fx_logged={fx_logged}",
+                )
+
+                rot_log = ws / "rot_tool_step_errors.jsonl"
+                rot_seen = ws / "rot_tool_errors_seen.json"
+                rot_log.write_text("\n".join(json.dumps({"i": k}) for k in range(12)) + "\n", encoding="utf-8")
+                os.environ["K3_TOOL_STEP_ERROR_LOG"] = str(rot_log)
+                os.environ["K3_TOOL_ERRORS_SEEN_PATH"] = str(rot_seen)
+                os.environ["K3_MAX_TOOL_STEP_ERROR_LINES"] = "10"
+                _track_last_tool_step_error({"conversationId": "rot-conv-1", "transcriptPath": str(v161_fail)})
+                rot_rows = [json.loads(ln) for ln in rot_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                test(
+                    "Audit R1n: tool_step_errors.jsonl rotates to K3_MAX_TOOL_STEP_ERROR_LINES keeping newest entry",
+                    len(rot_rows) == 10 and rot_rows[0].get("i") == 3 and rot_rows[-1].get("conversation_id") == "rot-conv-1",
+                    f"count={len(rot_rows)} first={rot_rows[0] if rot_rows else None} last={rot_rows[-1] if rot_rows else None}",
+                )
+            finally:
+                for k, v in saved_fx.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            fx_checked, fx_viol = verify_parallel_result_order(v161_steps)
+            swapped_steps = [
+                {"type": "PLANNER_RESPONSE", "step_index": 10, "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    {"name": "read_file", "args": {"Path": "doc.md"}},
+                ]},
+                {"type": "GENERIC", "step_index": 11, "status": "DONE", "content": "read_file finished first"},
+                {"type": "GENERIC", "step_index": 12, "status": "DONE", "exit_code": 0, "content": "Command exited with code 0."},
+            ]
+            sw_checked, sw_viol = verify_parallel_result_order(swapped_steps)
+            test(
+                "Audit R1l: parallel result-ordering canary passes fixture and catches swapped batch",
+                fx_checked == 2 and fx_viol == [] and sw_checked == 1 and len(sw_viol) == 1,
+                f"fx=({fx_checked}, {fx_viol}) sw=({sw_checked}, {sw_viol})",
             )
 
             # Recovered transient WinError 10054 suppressed once later healthy tool_router entry exists

@@ -121,6 +121,9 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
             yield str(name), (args if isinstance(args, dict) else {})
 
 
+MAX_TOOL_STEP_ERROR_LINES = 500
+
+
 def _track_last_tool_step_error(payload: dict) -> None:
     """
     F-07 Non-Flooding Tool Step Error Tracker:
@@ -224,8 +227,29 @@ def _track_last_tool_step_error(payload: dict) -> None:
             "exit_code": exit_code if is_nonzero_exit else None,
             "snippet": content[:300],
         }
-        with open(err_log, "a", encoding="utf-8") as out_f:
-            out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        new_line = json.dumps(rec, ensure_ascii=False)
+        try:
+            limit = max(1, int(os.environ.get("K3_MAX_TOOL_STEP_ERROR_LINES") or MAX_TOOL_STEP_ERROR_LINES))
+        except ValueError:
+            limit = MAX_TOOL_STEP_ERROR_LINES
+        existing = (
+            [ln for ln in err_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            if err_log.is_file()
+            else []
+        )
+        if len(existing) + 1 <= limit:
+            with open(err_log, "a", encoding="utf-8") as out_f:
+                out_f.write(new_line + "\n")
+        else:
+            trimmed = (existing + [new_line])[-limit:]
+            payload_text = "\n".join(trimmed) + "\n"
+            tmp = err_log.with_name(f"{err_log.name}.{os.getpid()}.tmp")
+            tmp.write_text(payload_text, encoding="utf-8")
+            try:
+                tmp.replace(err_log)
+            except PermissionError:
+                err_log.write_text(payload_text, encoding="utf-8")
+                tmp.unlink(missing_ok=True)
     except Exception as exc:
         log_hook_error("post_invocation_gate", exc, "track_last_tool_step_error")
 

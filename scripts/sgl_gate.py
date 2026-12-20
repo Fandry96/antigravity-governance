@@ -38,7 +38,8 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
         return {}
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
         return (repo_root or Path.cwd()) / ".agents" / "logs"
-    def atomic_write_json(path: Path, data: dict) -> None:
+    def atomic_write_json(path: Path | str, data: dict) -> None:
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")

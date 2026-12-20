@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install runtime test deps
-        run: pip install numpy
+        run: pip install numpy detect-secrets
       - name: Py-compile all scripts & tests
         run: python -m compileall -q scripts tests skills
       - name: Run full offline hook contract suite
@@ -26,3 +26,5 @@ jobs:
         run: python tests/test_hooks.py --canary
       - name: Run source-grounded claims verifier
         run: python scripts/verify_claims.py examples/sample.claims.json
+      - name: Run secret scan (detect-secrets)
+        run: python -c "import subprocess, sys; files = subprocess.check_output(['git', 'ls-files'], text=True).splitlines(); sys.exit(subprocess.call(['detect-secrets-hook', *files]))"

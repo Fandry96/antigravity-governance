@@ -54,12 +54,19 @@ except Exception as _hook_io_exc:  # broken (not just missing) _hook_io must not
             return Path(override)
         return (repo_root or Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())) / ".agents" / "state" / "hook_heartbeat.json"
 
-    def atomic_write_json(path: Path, data: dict) -> None:
+    def atomic_write_json(path: Path | str, data: dict) -> None:
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    def merge_heartbeat_fields(hb_path: Path, updates: dict, defaults: dict | None = None, max_retries: int = 60) -> dict:
+    def merge_heartbeat_fields(hb_path: Path | str, updates: dict, defaults: dict | None = None, max_retries: int = 60) -> dict:
+        if isinstance(hb_path, str) and "/" not in hb_path and "\\" not in hb_path and not Path(hb_path).suffix:
+            return {}
+        hb_path = Path(hb_path)
         hb = json.loads(hb_path.read_text(encoding="utf-8")) if hb_path.is_file() else {}
+        if defaults:
+            for k, v in defaults.items():
+                hb.setdefault(k, v)
         hb.update(updates)
         atomic_write_json(hb_path, hb)
         return hb

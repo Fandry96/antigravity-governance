@@ -1,7 +1,7 @@
 {
   "name": "antigravity-governance",
   "displayName": "Antigravity Governance",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Production Antigravity Plugin 1.1.0 governance bundle: 9 deterministic lifecycle hooks, secret gating and redaction, self-accumulating pitfall memory, local GPU hybrid tool router, and offline contract tests.",
   "logo": "assets/logo.svg",
   "author": {

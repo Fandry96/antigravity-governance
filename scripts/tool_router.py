@@ -124,7 +124,7 @@ SKILL_PATTERNS = {
     "fastapi-pro": re.compile(r"\b(fastapi|pydantic v2|uvicorn|async sqlalchemy|starlette)\b", re.I),
     "nextjs-best-practices": re.compile(r"\b(next\.?js|app router|server actions?|next-intl|rsc|isr)\b", re.I),
     "react-best-practices": re.compile(r"\b(react 19|useeffect|usememo|hydration|re-?renders?|bundle barrel)\b", re.I),
-    "typescript-pro": re.compile(r"\b(typescript|tsconfig|branded types?|mapped types?|variance)\b", re.I),
+    "typescript-pro": re.compile(r"\b(typescript|tsconfig|branded types?|mapped types?|infer |variance)\b", re.I),
     "firebase": re.compile(r"\b(firebase|firestore|app hosting|security rules|firebase auth)\b", re.I),
     "gcp-cloud-run": re.compile(r"\b(cloud run|gcloud run|artifact registry|pub/sub trigger|cloud run functions?)\b", re.I),
     "adk-python": re.compile(r"\b(google\.adk|adk 2\.0|llmagent|mcptoolset|toolcontext|sequentialagent)\b", re.I),

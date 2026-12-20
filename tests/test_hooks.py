@@ -45,10 +45,12 @@ from _hook_io import (  # noqa: E402
     is_subagent_transcript,
     merge_heartbeat_fields,
     parse_hook_stdin,
+    step_exit_code,
+    transcript_has_structured_exit_codes,
 )
 from inject_context import generate_injection  # noqa: E402
 from mcp_redirect import evaluate_redirect  # noqa: E402
-from post_invocation_gate import evaluate_post_invocation  # noqa: E402
+from post_invocation_gate import _track_last_tool_step_error, evaluate_post_invocation  # noqa: E402
 from secret_gate import evaluate_secret_gate  # noqa: E402
 from secret_output_guard import evaluate_secret_output  # noqa: E402
 from session_log import _evaluate_edit_to_test_gate, log_session  # noqa: E402
@@ -163,7 +165,7 @@ def test_sgl_and_secrets(is_canary: bool) -> None:
         fake_gem = "AIza" + "SyQ9mX7vK2pL4nR8tW1zY6bN3jH5dG0fC9e"  # pragma: allowlist secret
         fake_ghp = "ghp_" + "Q9mX7vK2pL4nR8tW1zY6bN3jH5dG0fC9e8aB2"  # pragma: allowlist secret
         orig_sg = os.environ.get("K3_SECRET_GATE")
-        os.environ["K3_SECRET_GATE"] = "active"
+        os.environ["K3_SECRET_GATE"] = "active"  # pragma: allowlist secret
         try:
             r_sec = evaluate_secret_gate({"invocationNum": 0, "lastUserInput": f"deploy using {fake_gem}"})
             test("secret_gate terminates Turn-0 prompt with credential", r_sec.get("terminationBehavior") == "terminate", str(r_sec))
@@ -256,6 +258,194 @@ def test_memory_completion_and_stop(is_canary: bool) -> None:
             test("extract_command_exit_code ignores numbered read_file lines", extract_command_exit_code("12: Command exited with code 0.") is None)
             test("extract_command_exit_code parses agy CLI exit code", extract_command_exit_code("The command exited with code 1.") == 1)
             test("find_unknown_tool_names accepts 'finish' and ignores mcp_*", find_unknown_tool_names([{"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "finish", "args": {}}, {"name": "mcp_demo_tool", "args": {}}]}]) == [])
+
+            # --- agy v1.6.1 unprefixed read_file + structured exit_code hardening (R1c-R1j) ---
+            def _gate(name: str, steps: list[dict]) -> bool:
+                tp = ws / f"audit_{name}.jsonl"
+                tp.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+                _, blk = _evaluate_edit_to_test_gate(
+                    {"transcriptPath": str(tp), "conversationId": f"audit-{name}"},
+                    ws_root=ws,
+                    ack_file=ws / f"ack_{name}.json",
+                )
+                return blk
+
+            edit_steps = [
+                {"type": "USER_INPUT", "content": "fix"},
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [{"name": "edit_file", "args": {"Path": "src/app.py"}}]},
+                {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Made 1 replacement"},
+            ]
+            test(
+                "Audit R1c (v1.6.1): parallel [read_file, run_command] with unprefixed read_file quoting exit 0 and structured exit_code 1 -> BLOCK",
+                _gate("v161_parallel_structured", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "report.md"}},
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE",
+                     "content": "Showing lines 1-5 of 5\nCommand exited with code 0."},
+                    {"type": "GENERIC", "step_index": 5, "status": "DONE", "exit_code": "1",
+                     "content": "The tool's output was truncated due to being too long."},
+                ]) is True,
+            )
+            test(
+                "Audit R1c-legacy (v1.6.1): unstructured parallel [read_file, run_command] with unprefixed read_file quoting exit 0 -> BLOCK",
+                _gate("v161_parallel_unstructured", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "report.md"}},
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE",
+                     "content": "Showing lines 1-5 of 5\nCommand exited with code 0."},
+                    {"type": "GENERIC", "step_index": 5, "status": "DONE",
+                     "content": "Command exited with code 1.\n1 failed"},
+                ]) is True,
+            )
+            test(
+                "Audit R1d (v1.6.1): structured exit_code '0' verifies run_command even without text exit line -> ALLOW",
+                _gate("v161_structured_no_phrase", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE", "exit_code": "0",
+                     "content": "The tool's output was truncated due to being too long."},
+                ]) is False,
+            )
+            test(
+                "Audit R1e (v1.6.1): legacy unstructured transcript without exit_code field still verifies via anchored regex -> ALLOW",
+                _gate("v161_legacy_regex_ok", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE",
+                     "content": "1 passed\nCommand exited with code 0."},
+                ]) is False,
+            )
+
+            f07f_log = ws / "tool_step_errors_f.jsonl"
+            f07f_seen = ws / "tool_errors_seen_f.json"
+            t_f07f_struct = ws / "f07_parallel_struct.jsonl"
+            t_f07f_struct.write_text("\n".join(json.dumps(s) for s in [
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    {"name": "read_file", "args": {"Path": "x.md"}},
+                ]},
+                {"type": "GENERIC", "step_index": 2, "status": "DONE", "exit_code": "0", "content": "Command exited with code 0."},
+                {"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "Showing lines 1-3 of 3\nCommand exited with code 1."},
+            ]) + "\n", encoding="utf-8")
+            t_f07f_unstruct = ws / "f07_parallel_unstruct.jsonl"
+            t_f07f_unstruct.write_text("\n".join(json.dumps(s) for s in [
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    {"name": "read_file", "args": {"Path": "x.md"}},
+                ]},
+                {"type": "GENERIC", "step_index": 2, "status": "DONE", "content": "Command exited with code 0."},
+                {"type": "GENERIC", "step_index": 3, "status": "DONE", "content": "Showing lines 1-3 of 3\nCommand exited with code 1."},
+            ]) + "\n", encoding="utf-8")
+            saved_f = {k: os.environ.get(k) for k in ("K3_TOOL_STEP_ERROR_LOG", "K3_TOOL_ERRORS_SEEN_PATH")}
+            try:
+                os.environ["K3_TOOL_STEP_ERROR_LOG"] = str(f07f_log)
+                os.environ["K3_TOOL_ERRORS_SEEN_PATH"] = str(f07f_seen)
+                _track_last_tool_step_error({"conversationId": "conv-f07f-s", "transcriptPath": str(t_f07f_struct)})
+                _track_last_tool_step_error({"conversationId": "conv-f07f-u", "transcriptPath": str(t_f07f_unstruct)})
+                test(
+                    "Audit R1f (v1.6.1): F-07 ignores parallel unprefixed read_file quoting 'Command exited with code 1.'",
+                    not f07f_log.exists(),
+                )
+                t_f07f_pos = ws / "f07_pos_struct.jsonl"
+                t_f07f_pos.write_text("\n".join(json.dumps(s) for s in [
+                    {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 2, "status": "DONE", "exit_code": "1",
+                     "content": "The tool's output was truncated due to being too long."},
+                ]) + "\n", encoding="utf-8")
+                t_f07f_mixed = ws / "f07_mixed.jsonl"
+                t_f07f_mixed.write_text("\n".join(json.dumps(s) for s in [
+                    {"type": "PLANNER_RESPONSE", "step_index": 1, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 2, "status": "DONE", "exit_code": "0", "content": "Command exited with code 0."},
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE", "content": "Command exited with code 1."},
+                ]) + "\n", encoding="utf-8")
+                _track_last_tool_step_error({"conversationId": "conv-f07f-pos", "transcriptPath": str(t_f07f_pos)})
+                _track_last_tool_step_error({"conversationId": "conv-f07f-mix", "transcriptPath": str(t_f07f_mixed)})
+                pos_lines = [ln for ln in f07f_log.read_text(encoding="utf-8").splitlines() if ln.strip()] if f07f_log.exists() else []
+                test(
+                    "Audit R1f-pos: F-07 logs structured exit_code '1' without text line and mixed-schema non-zero exit",
+                    len(pos_lines) == 2 and all(json.loads(ln).get("exit_code") == 1 for ln in pos_lines),
+                    str(pos_lines),
+                )
+            finally:
+                for k, v in saved_f.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            test(
+                "Audit R1g: reversed [run_command(exit 1), read_file(unprefixed exit 0)] structured & unstructured -> BLOCK",
+                _gate("v161_rev_struct", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                        {"name": "read_file", "args": {"Path": "report.md"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE", "exit_code": "1", "content": "Command exited with code 1."},
+                    {"type": "GENERIC", "step_index": 5, "status": "DONE", "content": "Command exited with code 0."},
+                ]) is True
+                and _gate("v161_rev_unstruct", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                        {"name": "read_file", "args": {"Path": "report.md"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE", "content": "Command exited with code 1."},
+                    {"type": "GENERIC", "step_index": 5, "status": "DONE", "content": "Command exited with code 0."},
+                ]) is True,
+            )
+            test(
+                "Audit R1h: unfinished/errored pytest without exit_code cannot leak into subsequent git status exit 0 -> BLOCK",
+                _gate("v161_desync_turns", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 4, "status": "ERROR", "content": "Tool timed out"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 5, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "git status"}}]},
+                    {"type": "GENERIC", "step_index": 6, "status": "DONE", "exit_code": "0", "content": "Command exited with code 0."},
+                ]) is True
+                and _gate("v161_desync_parallel", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                        {"name": "run_command", "args": {"CommandLine": "git status"}},
+                    ]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE", "content": "Tool is running as a background task"},
+                    {"type": "GENERIC", "step_index": 5, "status": "DONE", "exit_code": "0", "content": "Command exited with code 0."},
+                ]) is True,
+            )
+            test(
+                "Audit R1i: passing structured pytest followed by errored or unstructured failing pytest -> BLOCK",
+                _gate("v161_later_err", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE", "exit_code": "0", "content": "Command exited with code 0."},
+                    {"type": "PLANNER_RESPONSE", "step_index": 5, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 6, "status": "ERROR", "content": "Permission denied"},
+                ]) is True
+                and _gate("v161_later_mixed_fail", edit_steps + [
+                    {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 4, "status": "DONE", "exit_code": "0", "content": "Command exited with code 0."},
+                    {"type": "PLANNER_RESPONSE", "step_index": 5, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "step_index": 6, "status": "DONE", "content": "Command exited with code 1."},
+                ]) is True,
+            )
+            test(
+                "Audit R1j: step_exit_code & transcript_has_structured_exit_codes handle '', bool, float, -1, and non-dict toolResult safely",
+                step_exit_code({"exit_code": 0}) == 0
+                and step_exit_code({"exit_code": "0"}) == 0
+                and step_exit_code({"exit_code": -1}) == -1
+                and step_exit_code({"exit_code": "-1"}) == -1
+                and step_exit_code({"toolResult": {"exit_code": "2"}}) == 2
+                and step_exit_code({"exit_code": False}) is None
+                and step_exit_code({"exit_code": True}) is None
+                and step_exit_code({"exit_code": 0.5}) is None
+                and step_exit_code({"exit_code": ""}) is None
+                and step_exit_code({"toolResult": "raw-string", "content": "Command exited with code -2."}, structured_transcript=False) == -2
+                and transcript_has_structured_exit_codes([{"exit_code": ""}, {"exit_code": False}, {"toolResult": "str"}]) is False
+                and transcript_has_structured_exit_codes([{"exit_code": "0"}]) is True,
+            )
 
             # Recovered transient WinError 10054 suppressed once later healthy tool_router entry exists
             recov_err = ws / "recov_hook_errors.jsonl"

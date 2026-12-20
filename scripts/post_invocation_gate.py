@@ -41,23 +41,84 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
         pass
     def record_heartbeat(hook_name: str, event: str, **kwargs) -> dict:
         return {}
-    def atomic_write_json(path: Path, data: dict) -> None:
+    def atomic_write_json(path: Path | str, data: dict) -> None:
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 try:
-    from _hook_io import _iter_step_tool_calls, extract_command_exit_code
+    from _hook_io import (
+        _iter_step_tool_calls,
+        extract_command_exit_code,
+        step_exit_code,
+        transcript_has_structured_exit_codes,
+    )
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (\d+)\.?[ \t]*$")
+    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*$")
+    _STRICT_INT_FALLBACK_RE = re.compile(r"^[+-]?\d+$")
 
     def extract_command_exit_code(content: str) -> int | None:
         m = _EXIT_LINE_FALLBACK_RE.search(str(content or ""))
         return int(m.group(1)) if m else None
 
+    def step_exit_code(step: dict, *, structured_transcript: bool = False) -> int | None:
+        if not isinstance(step, dict):
+            return None
+        raw = step.get("exit_code")
+        tr = step.get("toolResult")
+        if raw is None and isinstance(tr, dict):
+            raw = tr.get("exit_code")
+        if not isinstance(raw, bool) and raw is not None:
+            if isinstance(raw, int):
+                return raw
+            if isinstance(raw, str) and _STRICT_INT_FALLBACK_RE.fullmatch(raw.strip()):
+                return int(raw.strip())
+        if structured_transcript:
+            return None
+        tr_content = tr.get("content") if isinstance(tr, dict) else ""
+        content = str(step.get("content") or tr_content or "")
+        return extract_command_exit_code(content)
+
+    def transcript_has_structured_exit_codes(steps: list) -> bool:
+        return any(step_exit_code(s, structured_transcript=True) is not None for s in (steps or []))
+
     def _iter_step_tool_calls(step: dict):
-        for tc in (step.get("tool_calls") or []) if isinstance(step, dict) else []:
-            if isinstance(tc, dict) and tc.get("name"):
-                yield str(tc["name"]), tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        if not isinstance(step, dict):
+            return
+        tcs = step.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    name = str(tc.get("name") or tc.get("tool") or "")
+                    if not name:
+                        continue
+                    args = tc.get("args") or tc.get("arguments") or tc.get("parameters") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except Exception:
+                            args = {}
+                    yield name, (args if isinstance(args, dict) else {})
+        tc = step.get("toolCall") or step.get("tool_call")
+        if isinstance(tc, dict):
+            name = str(tc.get("name") or tc.get("tool") or "")
+            if name:
+                args = tc.get("args") or tc.get("arguments") or tc.get("parameters") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {}
+                yield name, (args if isinstance(args, dict) else {})
+        name = step.get("toolName") or step.get("tool") or step.get("name")
+        if name and not tcs and not tc:
+            args = step.get("args") or step.get("arguments") or step.get("parameters") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except Exception:
+                    args = {}
+            yield str(name), (args if isinstance(args, dict) else {})
 
 
 def _track_last_tool_step_error(payload: dict) -> None:
@@ -104,13 +165,25 @@ def _track_last_tool_step_error(payload: dict) -> None:
         content = str(last_step.get("content") or "")
         is_err_status = status in ("ERROR", "FAILED")
 
-        # Attribute an exit code only if the most recent PLANNER_RESPONSE issued a run_command
-        issued_run_command = False
-        for _, prev in reversed(parsed[:-1]):
-            if prev.get("type") == "PLANNER_RESPONSE":
-                issued_run_command = any(n == "run_command" for n, _ in _iter_step_tool_calls(prev))
+        # Attribute an exit code only to a run_command result step (structured exit_code first,
+        # falling back to positional tool-call index on unstructured or mixed-schema transcripts).
+        prev_pos = None
+        prev_step = None
+        for pos in range(len(parsed) - 2, -1, -1):
+            if parsed[pos][1].get("type") == "PLANNER_RESPONSE":
+                prev_pos = pos
+                prev_step = parsed[pos][1]
                 break
-        exit_code = extract_command_exit_code(content) if issued_run_command else None
+        if prev_step is None:
+            exit_code = None
+        else:
+            prev_tools = [n for n, _ in _iter_step_tool_calls(prev_step)]
+            issued_run_command = "run_command" in prev_tools
+            exit_code = step_exit_code(last_step, structured_transcript=True) if issued_run_command else None
+            if exit_code is None and issued_run_command:
+                gen_idx = sum(1 for _, s in parsed[prev_pos + 1 :] if s.get("type") == "GENERIC") - 1
+                if 0 <= gen_idx < len(prev_tools) and prev_tools[gen_idx] == "run_command":
+                    exit_code = step_exit_code(last_step, structured_transcript=False)
         is_nonzero_exit = exit_code is not None and exit_code != 0
 
         if not is_err_status and not is_nonzero_exit:

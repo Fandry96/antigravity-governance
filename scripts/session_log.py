@@ -40,8 +40,9 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
         if isinstance(tcs, list):
             for tc in tcs:
                 if isinstance(tc, dict):
-                    name = str(tc.get("name") or "")
-                    args = tc.get("args") or {}
+                    name = str(tc.get("name") or tc.get("tool") or "")
+                    if not name: continue
+                    args = tc.get("args") or tc.get("arguments") or tc.get("parameters") or {}
                     if isinstance(args, str):
                         try: args = json.loads(args)
                         except Exception: args = {}
@@ -49,14 +50,15 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
         tc = step.get("toolCall") or step.get("tool_call")
         if isinstance(tc, dict):
             name = str(tc.get("name") or tc.get("tool") or "")
-            args = tc.get("args") or tc.get("arguments") or {}
-            if isinstance(args, str):
-                try: args = json.loads(args)
-                except Exception: args = {}
-            yield name, (args if isinstance(args, dict) else {})
+            if name:
+                args = tc.get("args") or tc.get("arguments") or tc.get("parameters") or {}
+                if isinstance(args, str):
+                    try: args = json.loads(args)
+                    except Exception: args = {}
+                yield name, (args if isinstance(args, dict) else {})
         name = step.get("toolName") or step.get("tool") or step.get("name")
         if name and not tcs and not tc:
-            args = step.get("args") or step.get("arguments") or {}
+            args = step.get("args") or step.get("arguments") or step.get("parameters") or {}
             if isinstance(args, str):
                 try: args = json.loads(args)
                 except Exception: args = {}
@@ -74,13 +76,37 @@ try:
         get_heartbeat_path,
         get_plugin_log_dir,
         merge_heartbeat_fields,
+        step_exit_code,
+        transcript_has_structured_exit_codes,
     )
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (\d+)\.?[ \t]*$")
+    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*$")
+    _STRICT_INT_FALLBACK_RE = re.compile(r"^[+-]?\d+$")
 
     def extract_command_exit_code(content: str) -> int | None:
         m = _EXIT_LINE_FALLBACK_RE.search(str(content or ""))
         return int(m.group(1)) if m else None
+
+    def step_exit_code(step: dict, *, structured_transcript: bool = False) -> int | None:
+        if not isinstance(step, dict):
+            return None
+        raw = step.get("exit_code")
+        tr = step.get("toolResult")
+        if raw is None and isinstance(tr, dict):
+            raw = tr.get("exit_code")
+        if not isinstance(raw, bool) and raw is not None:
+            if isinstance(raw, int):
+                return raw
+            if isinstance(raw, str) and _STRICT_INT_FALLBACK_RE.fullmatch(raw.strip()):
+                return int(raw.strip())
+        if structured_transcript:
+            return None
+        tr_content = tr.get("content") if isinstance(tr, dict) else ""
+        content = str(step.get("content") or tr_content or "")
+        return extract_command_exit_code(content)
+
+    def transcript_has_structured_exit_codes(steps: list) -> bool:
+        return any(step_exit_code(s, structured_transcript=True) is not None for s in (steps or []))
 
     def find_unknown_tool_names(steps: list) -> list[str]:
         return []
@@ -91,10 +117,11 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
         return (repo_root or Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())) / ".agents" / "logs"
 
-    def merge_heartbeat_fields(hb_path: Path, updates: dict, defaults: dict | None = None, max_retries: int = 60) -> dict:
+    def merge_heartbeat_fields(hb_path: Path | str, updates: dict, defaults: dict | None = None, max_retries: int = 60) -> dict:
         return {}
 
-    def atomic_write_json(path: Path, data: dict) -> None:
+    def atomic_write_json(path: Path | str, data: dict) -> None:
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -167,93 +194,60 @@ def _is_trivial_readonly_command(cmd: str) -> bool:
     return all(bool(_TRIVIAL_CMD_SEG_RE.search(seg)) for seg in segments)
 
 
-def _is_successful_run_command(step: dict) -> bool:
-    """
-    Checks if a step represents a successfully executed non-trivial run_command.
-    For GENERIC steps, inspects plaintext content case-insensitively for exit code status.
-    For tool call steps, inspects status and content.
-    """
-    if not isinstance(step, dict):
-        return False
-
-    content = str(step.get("content") or (step.get("toolResult") or {}).get("content") or "")
-
-    # Only a runtime-emitted, line-anchored exit line counts (never quoted file text)
-    exit_code = extract_command_exit_code(content)
-    if exit_code is not None:
-        return exit_code == 0
-
-    if step.get("type") in ("GENERIC", "PLANNER_RESPONSE"):
-        return False
-
-    tool_name = ""
-    cmd_str = ""
-    tc = step.get("toolCall") or step.get("tool_call")
-    if isinstance(tc, dict):
-        tool_name = str(tc.get("name") or tc.get("tool") or "")
-        args = tc.get("args") or tc.get("arguments") or {}
-        if isinstance(args, dict):
-            cmd_str = str(args.get("CommandLine") or args.get("command") or "")
-    if not tool_name:
-        tr = step.get("toolResult")
-        if isinstance(tr, dict) and tr.get("name") == "run_command":
-            tool_name = "run_command"
-        elif step.get("toolName") == "run_command" or step.get("name") == "run_command":
-            tool_name = "run_command"
-            args = step.get("args") or {}
-            if isinstance(args, dict):
-                cmd_str = str(args.get("CommandLine") or args.get("command") or "")
-
-    if tool_name == "run_command":
-        if _is_trivial_readonly_command(cmd_str):
-            return False
-        status = str(
-            step.get("status")
-            or (step.get("toolResult") or {}).get("status")
-            or step.get("toolStatus")
-            or ""
-        ).strip().upper()
-        if status in ("FAILED", "ERROR"):
-            return False
-        if status == "DONE":
-            return True
-
-    return False
-
-
 def _check_subsequent_verification(subsequent_steps: list[dict]) -> bool:
     """
     Returns True if subsequent steps contain a successful non-trivial run_command verification.
-    An exit code is only attributed when a run_command call is still awaiting its result, and
-    only from a line-anchored runtime exit line, so read_file output that merely quotes
-    'Command exited with code 0.' can never verify an edit.
+    Prefers structured `exit_code` on GENERIC run_command results (immune to agy v1.6.1
+    unprefixed read_file output); on legacy unstructured transcripts, attributes exit lines
+    positionally to the matching tool call in the preceding PLANNER_RESPONSE.
     Trivial inspection commands (git status/diff/log, ls, echo) neither verify an edit nor clear a prior failure.
     """
     last_outcome = None
+    structured = transcript_has_structured_exit_codes(subsequent_steps)
     pending_cmds: list[str] = []
+    pending_tools: list[tuple[str, str]] = []
 
     for s in subsequent_steps:
         if not isinstance(s, dict):
             continue
 
-        for tname, targs in _iter_step_tool_calls(s):
-            if tname == "run_command":
-                pending_cmds.append(str(targs.get("CommandLine") or targs.get("command") or targs.get("cmd") or ""))
-
-        content = str(s.get("content") or (s.get("toolResult") or {}).get("content") or "")
-        exit_code = extract_command_exit_code(content) if pending_cmds else None
-        if exit_code is not None:
-            cmd_for_result = pending_cmds.pop(0)
-            if exit_code == 0:
-                if not _is_trivial_readonly_command(cmd_for_result):
-                    last_outcome = True
-            else:
-                last_outcome = False
+        stype = s.get("type")
+        if stype == "PLANNER_RESPONSE":
+            pending_tools = []
+            pending_cmds = []
+            for tname, targs in _iter_step_tool_calls(s):
+                cmd = str(targs.get("CommandLine") or targs.get("command") or targs.get("cmd") or "")
+                pending_tools.append((tname, cmd))
+                if tname == "run_command":
+                    pending_cmds.append(cmd)
             continue
 
-        if s.get("type") == "GENERIC":
-            continue
-        if s.get("type") == "PLANNER_RESPONSE":
+        if stype == "GENERIC":
+            struct_code = step_exit_code(s, structured_transcript=True)
+            tr = s.get("toolResult")
+            status = str(s.get("status") or (tr.get("status") if isinstance(tr, dict) else "") or "").strip().upper()
+            tname, pos_cmd = pending_tools.pop(0) if pending_tools else ("", "")
+
+            if struct_code is not None:
+                cmd_for_result = pending_cmds.pop(0) if pending_cmds else pos_cmd
+                if struct_code == 0:
+                    if cmd_for_result and not _is_trivial_readonly_command(cmd_for_result):
+                        last_outcome = True
+                else:
+                    last_outcome = False
+            elif tname == "run_command":
+                if pending_cmds:
+                    pending_cmds.pop(0)
+                if status in ("FAILED", "ERROR"):
+                    last_outcome = False
+                else:
+                    txt_code = step_exit_code(s, structured_transcript=False)
+                    if txt_code is not None:
+                        if txt_code == 0:
+                            if not structured and not _is_trivial_readonly_command(pos_cmd):
+                                last_outcome = True
+                        else:
+                            last_outcome = False
             continue
 
         tool_name = ""
@@ -275,9 +269,10 @@ def _check_subsequent_verification(subsequent_steps: list[dict]) -> bool:
                     cmd_str = str(args.get("CommandLine") or args.get("command") or "")
 
         if tool_name == "run_command":
+            tr_obj = s.get("toolResult")
             status = str(
                 s.get("status")
-                or (s.get("toolResult") or {}).get("status")
+                or (tr_obj.get("status") if isinstance(tr_obj, dict) else "")
                 or s.get("toolStatus")
                 or ""
             ).strip().upper()

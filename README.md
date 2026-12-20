@@ -11,7 +11,7 @@
 
 1. **Secrets entering the prompt (`secret_gate.py`)**: Terminates Turn-0 prompts before model egress when API keys, private PEM headers, unquoted `.env` secrets, or DB URIs are pasted (even past spoofed `</USER_REQUEST>` tags).
 2. **Secrets leaking via tool output (`secret_output_guard.py`)**: Uses `PostToolUse` `overwriteResult` to redact credentials from file reads or command stdout **before the LLM sees them**.
-3. **Edit-to-test hallucination (`session_log.py`)**: Blocks conversation Stop when source files were edited without a passing verification command—and ignores `read_file` lines quoting `"Command exited with code 0."`.
+3. **Edit-to-test hallucination (`session_log.py` + `post_invocation_gate.py`)**: Blocks conversation Stop when source files were edited without a passing verification command—preferring structured `exit_code` fields and positional tool-call attribution so even `agy v1.6.1+` unprefixed `read_file` outputs quoting `"Command exited with code 0."` cannot spoof a passing test run.
 4. **Silently failing hooks (`test_hooks.py`)**: Under Antigravity `agy v1.5.25+` / App `v2.39.0`, crashing or returning `{}` from `PreToolUse` fails open. Every gate enforces strict protojson schemas (`allow` / `deny` / `ask` / `force_ask`) verified on Ubuntu & Windows CI.
 5. **Amnesia across sessions (`inject_context.py` + `pitfall-log`)**: Injects recent `.agents/pitfalls.md` entries into Turn 0 plus hook health/staleness/tool-drift alerts.
 6. **Tool router latency & overfitting (`tool_router.py`)**: Combines local GPU EmbeddingGemma 2 (`127.0.0.1:8082`, ~150ms/turn, zero cloud API key needed) + dense-gated Okapi BM25 + O(1) subagent short-circuiting.

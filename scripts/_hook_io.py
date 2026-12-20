@@ -144,7 +144,7 @@ def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
         if tb:
             for frame in reversed(tb):
                 fn = frame.filename.replace("\\", "/").lower()
-                if "k3-governance" in fn or "/.agents/" in fn:
+                if "antigravity-governance" in fn or "k3-governance" in fn or "/.agents/" in fn:
                     line_no = frame.lineno
                     break
             if not line_no:
@@ -427,10 +427,12 @@ def check_hook_staleness(hb_data: dict, stale_turns: int = 5) -> list[str]:
 
 
 # Anchored: the runtime emits "Command exited with code N." (IDE) or
-# "The command exited with code N." (agy CLI) on its own line. File contents
-# returned by read_file are prefixed with "NNN: ", and test output quoting the
-# phrase is indented, so neither can match a line-anchored pattern.
-_EXIT_LINE_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (\d+)\.?[ \t]*$")
+# "The command exited with code N." (agy CLI) on its own line. Because agy v1.6.1
+# omits "NNN: " line-number prefixes from read_file output by default, callers must
+# prefer structured `exit_code` via `step_exit_code` (or verify positionally that
+# the step belongs to `run_command`) rather than relying on prefix-free exclusion.
+_EXIT_LINE_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*$")
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
 
 
 def extract_command_exit_code(content: str) -> int | None:
@@ -439,6 +441,47 @@ def extract_command_exit_code(content: str) -> int | None:
         return None
     m = _EXIT_LINE_RE.search(str(content))
     return int(m.group(1)) if m else None
+
+
+def _parse_strict_int(raw: object) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if _STRICT_INT_RE.fullmatch(s):
+            return int(s)
+    return None
+
+
+def step_exit_code(step: dict, *, structured_transcript: bool = False) -> int | None:
+    """
+    Returns the command exit code from a transcript result step, or None.
+    Prefers the structured `exit_code` field emitted on `run_command` GENERIC steps
+    (never present on `read_file` steps). When `structured_transcript` is True, a
+    step without `exit_code` is never treated as a command result; otherwise falls
+    back to line-anchored `extract_command_exit_code` for legacy transcripts.
+    """
+    if not isinstance(step, dict):
+        return None
+    raw = step.get("exit_code")
+    tr = step.get("toolResult")
+    if raw is None and isinstance(tr, dict):
+        raw = tr.get("exit_code")
+    parsed = _parse_strict_int(raw)
+    if parsed is not None:
+        return parsed
+    if structured_transcript:
+        return None
+    tr_content = tr.get("content") if isinstance(tr, dict) else ""
+    content = str(step.get("content") or tr_content or "")
+    return extract_command_exit_code(content)
+
+
+def transcript_has_structured_exit_codes(steps: list) -> bool:
+    """Returns True if any step in steps carries a valid structured integer exit_code field."""
+    return any(step_exit_code(s, structured_transcript=True) is not None for s in (steps or []))
 
 
 # Empirical baseline: every tool name seen across 536 local transcripts
@@ -607,6 +650,8 @@ __all__ = [
     "record_heartbeat",
     "check_hook_staleness",
     "extract_command_exit_code",
+    "transcript_has_structured_exit_codes",
+    "step_exit_code",
     "find_unknown_tool_names",
     "is_subagent_transcript",
     "_iter_step_tool_calls",

@@ -71,7 +71,7 @@
   "secret-output-guard": {
     "PostToolUse": [
       {
-        "matcher": "run_command|read_file|view_file",
+        "matcher": "run_command|read_file|view_file|grep_search|read_resource|read_url_content|call_mcp_tool|mcp_.*",
         "hooks": [
           {
             "type": "command",

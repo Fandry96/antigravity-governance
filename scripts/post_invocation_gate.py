@@ -9,6 +9,7 @@ Input (stdin): JSON with invocationNum, artifactDirectoryPath, etc.
 Output (stdout): JSON with optional injectSteps and terminationBehavior.
 """
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -25,14 +26,24 @@ if str(_SCRIPT_DIR) not in sys.path:
 try:
     from _hook_io import (
         REPO_ROOT,
+        append_jsonl_bounded,
         atomic_write_json,
         get_plugin_log_dir,
         get_plugin_state_dir,
+        heartbeat_lock,
         log_hook_error,
         record_heartbeat,
     )
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    REPO_ROOT = Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())
+    REPO_ROOT = (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())
+    @contextlib.contextmanager
+    def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: float = 0.004):
+        yield True
+    def append_jsonl_bounded(path: Path | str, record: dict, max_lines: int = 1000, *, log_errors: bool = True) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(record, ensure_ascii=True) + "\n")
     def get_plugin_state_dir(repo_root: Path | None = None) -> Path:
         return (repo_root or REPO_ROOT) / ".agents" / "state"
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
@@ -54,26 +65,35 @@ try:
         transcript_has_structured_exit_codes,
     )
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*$")
-    _STRICT_INT_FALLBACK_RE = re.compile(r"^[+-]?\d+$")
+    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?aim)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*\r?$")
+    _STRICT_INT_FALLBACK_RE = re.compile(r"^[+-]?\d+$", re.ASCII)
 
     def extract_command_exit_code(content: str) -> int | None:
         m = _EXIT_LINE_FALLBACK_RE.search(str(content or ""))
-        return int(m.group(1)) if m else None
+        if not m:
+            return None
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
 
     def step_exit_code(step: dict, *, structured_transcript: bool = False) -> int | None:
         if not isinstance(step, dict):
             return None
-        raw = step.get("exit_code")
         tr = step.get("toolResult")
+        has_explicit_key = "exit_code" in step or (isinstance(tr, dict) and "exit_code" in tr)
+        raw = step.get("exit_code")
         if raw is None and isinstance(tr, dict):
             raw = tr.get("exit_code")
         if not isinstance(raw, bool) and raw is not None:
             if isinstance(raw, int):
                 return raw
             if isinstance(raw, str) and _STRICT_INT_FALLBACK_RE.fullmatch(raw.strip()):
-                return int(raw.strip())
-        if structured_transcript:
+                try:
+                    return int(raw.strip())
+                except ValueError:
+                    return None
+        if structured_transcript or has_explicit_key:
             return None
         tr_content = tr.get("content") if isinstance(tr, dict) else ""
         content = str(step.get("content") or tr_content or "")
@@ -161,7 +181,7 @@ def _track_last_tool_step_error(payload: dict) -> None:
         if not parsed:
             return
         last_line_idx, last_step = parsed[-1]
-        if last_step.get("type") != "GENERIC":
+        if last_step.get("type") not in ("GENERIC", "CORTEX_STEP_TYPE_GENERIC"):
             return
 
         status = str(last_step.get("status") or "").strip().upper()
@@ -169,22 +189,24 @@ def _track_last_tool_step_error(payload: dict) -> None:
         is_err_status = status in ("ERROR", "FAILED")
 
         # Attribute an exit code only to a run_command result step (structured exit_code first,
-        # falling back to positional tool-call index on unstructured or mixed-schema transcripts).
+        # falling back to positional tool-call index only on unstructured transcripts).
+        structured = transcript_has_structured_exit_codes([s for _, s in parsed])
         prev_pos = None
         prev_step = None
         for pos in range(len(parsed) - 2, -1, -1):
-            if parsed[pos][1].get("type") == "PLANNER_RESPONSE":
+            if parsed[pos][1].get("type") in ("PLANNER_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"):
                 prev_pos = pos
                 prev_step = parsed[pos][1]
                 break
-        if prev_step is None:
-            exit_code = None
-        else:
+        exit_code = step_exit_code(last_step, structured_transcript=True)
+        if exit_code is None and prev_step is not None and prev_pos is not None:
             prev_tools = [n for n, _ in _iter_step_tool_calls(prev_step)]
-            issued_run_command = "run_command" in prev_tools
-            exit_code = step_exit_code(last_step, structured_transcript=True) if issued_run_command else None
-            if exit_code is None and issued_run_command:
-                gen_idx = sum(1 for _, s in parsed[prev_pos + 1 :] if s.get("type") == "GENERIC") - 1
+            batch_all_run_cmd = bool(prev_tools) and all(n == "run_command" for n in prev_tools)
+            if "run_command" in prev_tools and (not structured or batch_all_run_cmd):
+                gen_idx = sum(
+                    1 for _, s in parsed[prev_pos + 1 :]
+                    if s.get("type") in ("GENERIC", "CORTEX_STEP_TYPE_GENERIC")
+                ) - 1
                 if 0 <= gen_idx < len(prev_tools) and prev_tools[gen_idx] == "run_command":
                     exit_code = step_exit_code(last_step, structured_transcript=False)
         is_nonzero_exit = exit_code is not None and exit_code != 0
@@ -198,27 +220,30 @@ def _track_last_tool_step_error(payload: dict) -> None:
 
         seen_override = os.environ.get("K3_TOOL_ERRORS_SEEN_PATH")
         seen_path = Path(seen_override) if seen_override else (get_plugin_state_dir() / "tool_errors_seen.json")
-        seen_data: dict = {"keys": []}
-        if seen_path.is_file():
-            try:
-                loaded = json.loads(seen_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("keys"), list):
-                    seen_data = loaded
-            except Exception:
-                seen_data = {"keys": []}
+        with heartbeat_lock(seen_path) as acquired:
+            if not acquired:
+                log_hook_error("post_invocation_gate", TimeoutError("heartbeat_lock contention"), f"tool_errors_seen:{seen_path}")
+                return
+            seen_data: dict = {"keys": []}
+            if seen_path.is_file():
+                try:
+                    loaded = json.loads(seen_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("keys"), list):
+                        seen_data = loaded
+                except Exception:
+                    seen_data = {"keys": []}
 
-        keys_list: list[str] = [str(k) for k in seen_data.get("keys", [])]
-        if dedup_key in keys_list:
-            return
+            keys_list: list[str] = [str(k) for k in seen_data.get("keys", [])]
+            if dedup_key in keys_list:
+                return
 
-        keys_list.append(dedup_key)
-        if len(keys_list) > 200:
-            keys_list = keys_list[-200:]
-        atomic_write_json(seen_path, {"keys": keys_list})
+            keys_list.append(dedup_key)
+            if len(keys_list) > 200:
+                keys_list = keys_list[-200:]
+            atomic_write_json(seen_path, {"keys": keys_list})
 
         log_override = os.environ.get("K3_TOOL_STEP_ERROR_LOG")
         err_log = Path(log_override) if log_override else (get_plugin_log_dir() / "tool_step_errors.jsonl")
-        err_log.parent.mkdir(parents=True, exist_ok=True)
         rec = {
             "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "conversation_id": conv_id,
@@ -227,35 +252,19 @@ def _track_last_tool_step_error(payload: dict) -> None:
             "exit_code": exit_code if is_nonzero_exit else None,
             "snippet": content[:300],
         }
-        new_line = json.dumps(rec, ensure_ascii=False)
+        raw_lim = (os.environ.get("K3_MAX_TOOL_STEP_ERROR_LINES") or "").strip()
         try:
-            limit = max(1, int(os.environ.get("K3_MAX_TOOL_STEP_ERROR_LINES") or MAX_TOOL_STEP_ERROR_LINES))
+            parsed_lim = int(raw_lim) if raw_lim else MAX_TOOL_STEP_ERROR_LINES
+            limit = parsed_lim if parsed_lim >= 1 else MAX_TOOL_STEP_ERROR_LINES
         except ValueError:
             limit = MAX_TOOL_STEP_ERROR_LINES
-        existing = (
-            [ln for ln in err_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-            if err_log.is_file()
-            else []
-        )
-        if len(existing) + 1 <= limit:
-            with open(err_log, "a", encoding="utf-8") as out_f:
-                out_f.write(new_line + "\n")
-        else:
-            trimmed = (existing + [new_line])[-limit:]
-            payload_text = "\n".join(trimmed) + "\n"
-            tmp = err_log.with_name(f"{err_log.name}.{os.getpid()}.tmp")
-            tmp.write_text(payload_text, encoding="utf-8")
-            try:
-                tmp.replace(err_log)
-            except PermissionError:
-                err_log.write_text(payload_text, encoding="utf-8")
-                tmp.unlink(missing_ok=True)
+        append_jsonl_bounded(err_log, rec, max_lines=limit)
     except Exception as exc:
         log_hook_error("post_invocation_gate", exc, "track_last_tool_step_error")
 
 
 def find_task_md(artifact_dir: str) -> Path | None:
-    """Walk artifact dir looking for task.md."""
+    """Checks artifact dir root for task.md."""
     if not artifact_dir:
         return None
     p = Path(artifact_dir) / "task.md"
@@ -322,29 +331,33 @@ def _check_and_bump_force_continue(conv_id: str, task_path: Path) -> bool:
     key = f"{conv_id or 'anon'}:{str(task_path)}:{task_sha}"
     state_path = _get_post_inv_state_path()
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
-        if not isinstance(state, dict):
-            state = {}
-    except Exception:
-        state = {}
+        with heartbeat_lock(state_path) as acquired:
+            if not acquired:
+                log_hook_error("post_invocation_gate", TimeoutError("heartbeat_lock contention"), f"post_inv_state:{state_path}")
+                return False
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+                if not isinstance(state, dict):
+                    state = {}
+            except Exception:
+                state = {}
 
-    entry = state.get(key) if isinstance(state.get(key), dict) else {}
-    count = int(entry.get("count", 0))
-    if count >= MAX_FORCED_CONTINUES:
-        return False
+            entry = state.get(key) if isinstance(state.get(key), dict) else {}
+            count = int(entry.get("count", 0))
+            if count >= MAX_FORCED_CONTINUES:
+                return False
 
-    state[key] = {
-        "count": count + 1,
-        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-    }
-    if len(state) > 200:
-        items = sorted(
-            state.items(),
-            key=lambda kv: kv[1].get("ts", "") if isinstance(kv[1], dict) else "",
-        )[-200:]
-        state = dict(items)
-    try:
-        atomic_write_json(state_path, state)
+            state[key] = {
+                "count": count + 1,
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            }
+            if len(state) > 200:
+                items = sorted(
+                    state.items(),
+                    key=lambda kv: kv[1].get("ts", "") if isinstance(kv[1], dict) else "",
+                )[-200:]
+                state = dict(items)
+            atomic_write_json(state_path, state)
     except Exception as exc:
         log_hook_error("post_invocation_gate", exc, "write_post_inv_state")
     return True
@@ -356,60 +369,59 @@ def evaluate_post_invocation(payload: dict) -> dict:
     Recognizes agy v1.5.6 `continuationActive` / `continuation_active: true`
     (preventing infinite continuation loops) and caps per-task force_continue runs.
     """
-    if not isinstance(payload, dict):
-        return {}
-    if payload.get("continuation_active") is True or payload.get("continuationActive") is True:
-        return {}
-
-    artifact_dir = str(payload.get("artifactDirectoryPath") or "")
-    invocation_num = int(payload.get("invocationNum", 0) or 0)
-
-    # Only check after a few invocations (let the agent warm up)
-    if invocation_num < 3:
-        return {}
-
-    task_path = find_task_md(artifact_dir)
-    if not task_path:
-        # No task.md — nothing to enforce
-        return {}
-
     try:
+        if not isinstance(payload, dict):
+            return {}
+        if payload.get("continuation_active") is True or payload.get("continuationActive") is True:
+            return {}
+
+        artifact_dir = str(payload.get("artifactDirectoryPath") or "")
+        invocation_num = int(payload.get("invocationNum", 0) or 0)
+
+        # Only check after a few invocations (let the agent warm up)
+        if invocation_num < 3:
+            return {}
+
+        task_path = find_task_md(artifact_dir)
+        if not task_path:
+            # No task.md — nothing to enforce
+            return {}
+
         stats = parse_tasks(task_path)
-    except Exception as e:
-        log_hook_error("post_invocation_gate", e, "parse_tasks")
-        return {}
-    total = stats["total"]
-    remaining = stats["remaining"]
-    completed = stats["completed"]
-    in_progress = stats["in_progress"]
-    pending = stats["pending"]
+        total = stats["total"]
+        remaining = stats["remaining"]
+        completed = stats["completed"]
+        in_progress = stats["in_progress"]
+        pending = stats["pending"]
 
-    if total == 0 or remaining <= 0:
-        return {}
+        if total == 0 or remaining <= 0:
+            return {}
 
-    conv_id = str(payload.get("rootConversationId") or payload.get("conversationId") or "")
-    if str(payload.get("hookEventName") or "") != "Stop":
+        conv_id = str(payload.get("rootConversationId") or payload.get("conversationId") or "")
         if not _check_and_bump_force_continue(conv_id, task_path):
             return {}
 
-    detail_parts = []
-    if in_progress > 0:
-        detail_parts.append(f"{in_progress} in-progress")
-    if pending > 0:
-        detail_parts.append(f"{pending} pending")
-    detail_str = ", ".join(detail_parts)
+        detail_parts = []
+        if in_progress > 0:
+            detail_parts.append(f"{in_progress} in-progress")
+        if pending > 0:
+            detail_parts.append(f"{pending} pending")
+        detail_str = ", ".join(detail_parts)
 
-    msg = (
-        f"STOP-GATE: {remaining}/{total} tasks remain incomplete in task.md ({detail_str}). "
-        f"Do not stop until all tasks are marked [x]. "
-        f"Completed: {completed}/{total}."
-    )
-    if str(payload.get("hookEventName") or "") == "Stop":
-        return {"decision": "continue", "reason": msg}
-    return {
-        "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
-        "terminationBehavior": "force_continue",
-    }
+        msg = (
+            f"STOP-GATE: {remaining}/{total} tasks remain incomplete in task.md ({detail_str}). "
+            f"Do not stop until all tasks are marked [x]. "
+            f"Completed: {completed}/{total}."
+        )
+        if str(payload.get("hookEventName") or "") == "Stop":
+            return {"decision": "continue", "reason": msg}
+        return {
+            "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
+            "terminationBehavior": "force_continue",
+        }
+    except Exception as exc:
+        log_hook_error("post_invocation_gate", exc, "evaluate_post_invocation")
+        return {}
 
 
 def main():

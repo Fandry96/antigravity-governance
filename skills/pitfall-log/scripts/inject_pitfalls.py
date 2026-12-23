@@ -15,20 +15,28 @@ Usage:
         --error "SAFETY_BLOCK" \
         --cause "Explicit content triggers filters" \
         --fix "Merge system instruction into user content" \
-        --context "batch_extract_v3.py, gemini-4-argon" \
+        --context "batch_pipeline.py, gemini-4-argon" \
         --source "conversation-id-here"
 """
 
 import argparse
+import contextlib
 import io
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 
-# Force UTF-8 stdout on Windows
-if sys.platform == "win32":
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+try:
+    _SCRIPTS_DIR = Path(__file__).resolve().parents[3] / "scripts"
+    if _SCRIPTS_DIR.is_dir() and str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    from _hook_io import heartbeat_lock
+except Exception:
+    @contextlib.contextmanager
+    def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: float = 0.004):
+        yield True
 
 PITFALLS_FILENAME = "pitfalls.md"
 PITFALLS_DIR = ".agents"
@@ -72,8 +80,8 @@ def format_for_injection(content: str) -> str:
 
 
 def count_entries(content: str) -> int:
-    """Count the number of pitfall entries in the file."""
-    return content.count("\n### [")
+    """Count the number of pitfall entries in the file (including line 1)."""
+    return len(re.findall(r"(?m)^###\s+\[", content))
 
 
 def append_entry(
@@ -91,38 +99,41 @@ def append_entry(
     # Ensure directory exists
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Create file with header if it doesn't exist
-    if not path.exists():
-        path.write_text(HEADER, encoding="utf-8")
+    # Append atomically under advisory lock
+    with heartbeat_lock(path):
+        # Create file with header if it doesn't exist
+        if not path.exists():
+            path.write_text(HEADER, encoding="utf-8")
 
-    content = path.read_text(encoding="utf-8")
+        content = path.read_text(encoding="utf-8")
 
-    # Check entry count — distill if over MAX_ENTRIES
-    if count_entries(content) >= MAX_ENTRIES:
-        print(
-            f"[pitfall-log] WARNING: {path} has {MAX_ENTRIES}+ entries. "
-            f"Manual distillation recommended.",
-            file=sys.stderr,
-        )
+        # Check entry count — distill if over MAX_ENTRIES
+        if count_entries(content) >= MAX_ENTRIES:
+            print(
+                f"[pitfall-log] WARNING: {path} has {MAX_ENTRIES}+ entries. "
+                f"Manual distillation recommended.",
+                file=sys.stderr,
+            )
 
-    # Format the new entry
-    date = datetime.now().strftime("%Y-%m-%d")
-    entry = f"\n### [{date}] {tool} — {error}\n"
-    entry += f"- **Root Cause**: {cause}\n"
-    entry += f"- **Fix**: {fix}\n"
-    if context:
-        entry += f"- **Context**: {context}\n"
-    if source:
-        entry += f"- **Source**: conversation {source}\n"
+        # Format the new entry
+        date = datetime.now().strftime("%Y-%m-%d")
+        entry = f"\n### [{date}] {tool} — {error}\n"
+        entry += f"- **Root Cause**: {cause}\n"
+        entry += f"- **Fix**: {fix}\n"
+        if context:
+            entry += f"- **Context**: {context}\n"
+        if source:
+            entry += f"- **Source**: conversation {source}\n"
 
-    # Append
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(entry)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(entry)
 
     return str(path)
 
 
 def main():
+    if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         description="Pitfall Log — Self-accumulating failure memory"
     )

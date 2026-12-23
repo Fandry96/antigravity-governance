@@ -38,6 +38,7 @@ import numpy as np  # noqa: E402
 
 from _hook_io import (  # noqa: E402
     KNOWN_TOOL_NAMES,
+    append_jsonl_bounded,
     atomic_write_json,
     extract_command_exit_code,
     find_unknown_tool_names,
@@ -52,11 +53,12 @@ from _hook_io import (  # noqa: E402
 from inject_context import generate_injection  # noqa: E402
 from mcp_redirect import evaluate_redirect  # noqa: E402
 from post_invocation_gate import _track_last_tool_step_error, evaluate_post_invocation  # noqa: E402
-from secret_gate import evaluate_secret_gate  # noqa: E402
+from secret_gate import evaluate_secret_gate, redact_secrets_in_text  # noqa: E402
 from secret_output_guard import evaluate_secret_output  # noqa: E402
-from session_log import _evaluate_edit_to_test_gate, log_session  # noqa: E402
+from session_log import _evaluate_edit_to_test_gate, _is_artifact_file, _is_trivial_readonly_command, log_session  # noqa: E402
 from sgl_gate import evaluate_gate  # noqa: E402
 from skill_open_logger import evaluate_skill_open  # noqa: E402
+from tool_router import run as run_tool_router  # noqa: E402
 
 passed = 0
 failed = 0
@@ -72,33 +74,83 @@ def test(name: str, condition: bool, detail: str = "") -> None:
         print(f"  [FAIL] {name} -- {detail}")
 
 
-def validate_hook_stdout_schema(event: str, obj: object) -> tuple[bool, str]:
-    if not isinstance(obj, dict):
-        return False, f"{event} must be dict, got {type(obj).__name__}"
-    keys = set(obj.keys())
-    if event == "PreToolUse":
-        allowed_decisions = {"allow", "deny", "ask", "force_ask"}
-        if "decision" not in obj or obj["decision"] not in allowed_decisions:
-            return False, f"PreToolUse requires valid decision, got {obj!r}"
-        if not (keys <= {"decision", "reason"}):
-            return False, f"PreToolUse unknown keys: {keys}"
-    elif event == "PostToolUse":
-        if not (keys <= {"overwriteResult", "additional_context"}):
-            return False, f"PostToolUse unknown keys: {keys}"
-        if "overwriteResult" in obj and not isinstance(obj["overwriteResult"], str):
-            return False, "overwriteResult must be str"
-        if "additional_context" in obj and not isinstance(obj["additional_context"], str):
-            return False, "additional_context must be str"
-    elif event == "PreInvocation":
-        if not (keys <= {"injectSteps", "terminationBehavior"}):
-            return False, f"PreInvocation unknown keys: {keys}"
-    elif event == "PostInvocation":
-        if not (keys <= {"injectSteps", "terminationBehavior", "decision", "reason"}):
-            return False, f"PostInvocation unknown keys: {keys}"
-    elif event == "Stop":
-        if not (keys <= {"reason", "block", "decision"}):
-            return False, f"Stop unknown keys: {keys}"
+def _validate_inject_steps(steps: object) -> tuple[bool, str]:
+    if not isinstance(steps, list):
+        return False, f"injectSteps must be list, got {type(steps).__name__}"
+    for idx, item in enumerate(steps):
+        if not isinstance(item, dict) or len(item) != 1:
+            return False, f"injectSteps[{idx}] must be single-key dict: {item!r}"
+        k, v = next(iter(item.items()))
+        if k == "systemMessage":
+            if not isinstance(v, dict) or not (set(v.keys()) <= {"systemMessage", "metadata"}):
+                return False, f"injectSteps[{idx}].systemMessage invalid: {v!r}"
+            if "systemMessage" in v and not isinstance(v["systemMessage"], str):
+                return False, f"injectSteps[{idx}].systemMessage.systemMessage must be str"
+        elif k in ("userMessage", "ephemeralMessage"):
+            if not isinstance(v, str):
+                return False, f"injectSteps[{idx}].{k} must be str"
+        elif k == "errorMessage":
+            if not isinstance(v, dict) or not (set(v.keys()) <= {"userMessage"}) or not isinstance(v.get("userMessage", ""), str):
+                return False, f"injectSteps[{idx}].errorMessage invalid: {v!r}"
+        else:
+            return False, f"injectSteps[{idx}] unknown step key {k!r}"
     return True, ""
+
+
+def validate_hook_stdout_schema(event: str, out: object) -> tuple[bool, str]:
+    """Validates hook stdout JSON against exact hooks.md protojson field whitelists."""
+    if not isinstance(out, dict):
+        return False, f"{event} stdout must be JSON object, got {type(out).__name__}"
+    keys = set(out.keys())
+    if event == "PreToolUse":
+        allowed = {"decision", "reason", "permissionOverrides", "overwrite"}
+        extra = keys - allowed
+        if extra:
+            return False, f"PreToolUse unknown protojson field(s): {sorted(extra)}"
+        if out.get("decision") not in {"allow", "auto_approve", "deny", "ask", "force_ask", "deny_unless_prior_grant"}:
+            return False, f"PreToolUse invalid/missing decision: {out.get('decision')!r}"
+        if "reason" in out and not isinstance(out["reason"], str):
+            return False, "PreToolUse reason must be str"
+        if "permissionOverrides" in out and (
+            not isinstance(out["permissionOverrides"], list) or not all(isinstance(x, str) for x in out["permissionOverrides"])
+        ):
+            return False, "PreToolUse permissionOverrides must be list[str]"
+        if "overwrite" in out and not isinstance(out["overwrite"], dict):
+            return False, "PreToolUse overwrite must be dict"
+        return True, ""
+    if event == "PostToolUse":
+        allowed = {"overwriteResult", "additional_context"}
+        extra = keys - allowed
+        if extra:
+            return False, f"PostToolUse unknown protojson field(s): {sorted(extra)}"
+        if "overwriteResult" in out and not isinstance(out["overwriteResult"], str):
+            return False, "PostToolUse overwriteResult must be str"
+        if "additional_context" in out and not isinstance(out["additional_context"], str):
+            return False, "PostToolUse additional_context must be str"
+        return True, ""
+    if event == "SessionStart":
+        extra = keys - {"injectSteps"}
+        if extra:
+            return False, f"SessionStart unknown protojson field(s): {sorted(extra)}"
+        return _validate_inject_steps(out["injectSteps"]) if "injectSteps" in out else (True, "")
+    if event in ("PreInvocation", "PostInvocation"):
+        extra = keys - {"injectSteps", "terminationBehavior"}
+        if extra:
+            return False, f"{event} unknown protojson field(s): {sorted(extra)}"
+        allowed_tb = {"", "terminate"} if event == "PreInvocation" else {"", "force_continue", "terminate"}
+        if "terminationBehavior" in out and out["terminationBehavior"] not in allowed_tb:
+            return False, f"{event} invalid terminationBehavior: {out.get('terminationBehavior')!r}"
+        return _validate_inject_steps(out["injectSteps"]) if "injectSteps" in out else (True, "")
+    if event == "Stop":
+        extra = keys - {"decision", "reason"}
+        if extra:
+            return False, f"Stop unknown protojson field(s): {sorted(extra)}"
+        if "decision" in out and not isinstance(out["decision"], str):
+            return False, "Stop decision must be str"
+        if "reason" in out and not isinstance(out["reason"], str):
+            return False, "Stop reason must be str"
+        return True, ""
+    return False, f"Unknown hook event {event!r}"
 
 
 def _load_tool_router():
@@ -118,10 +170,19 @@ def test_protojson_contracts(is_canary: bool) -> None:
     test("Rejects PostToolUse overwriteResult dict", not validate_hook_stdout_schema("PostToolUse", {"overwriteResult": {"x": 1}})[0])
     test("Accepts PostToolUse empty {}", validate_hook_stdout_schema("PostToolUse", {})[0])
 
+    test("Rejects PostInvocation Stop-only 'decision'", not validate_hook_stdout_schema("PostInvocation", {"decision": "continue"})[0])
+    test("Rejects Stop unknown 'block'", not validate_hook_stdout_schema("Stop", {"block": True})[0])
+    test("Accepts SessionStart systemMessage", validate_hook_stdout_schema("SessionStart", {"injectSteps": [{"systemMessage": {"systemMessage": "hi"}}]})[0])
     for evt, out in (
         ("PreToolUse", evaluate_gate({"toolCall": {"name": "write_file", "args": {"Path": "src/app.py"}}})),
+        ("PreToolUse", evaluate_redirect({"toolCall": {"name": "run_command", "args": {"CommandLine": "echo ok"}}})),
+        ("PreToolUse", evaluate_skill_open({"toolCall": {"name": "read_file", "args": {"Path": "README.md"}}})),
+        ("PostToolUse", evaluate_secret_output({"result": "clean text"})),
         ("PreInvocation", generate_injection({"invocationNum": 1})),
+        ("PreInvocation", evaluate_secret_gate({"invocationNum": 1, "lastUserInput": "hello"})),
+        ("PreInvocation", run_tool_router({"invocationNum": 1, "lastUserInput": "hello"})),
         ("PostInvocation", evaluate_post_invocation({"invocationNum": 1, "artifactDirectoryPath": ""})),
+        ("Stop", log_session({"fullyIdle": False})),
     ):
         ok, err = validate_hook_stdout_schema(evt, out)
         test(f"Live {evt} output matches schema", ok, err)
@@ -513,6 +574,66 @@ def test_memory_completion_and_stop(is_canary: bool) -> None:
                 f"fx=({fx_checked}, {fx_viol}) sw=({sw_checked}, {sw_viol})",
             )
 
+            # Audit R1o-R1s (v1.0.3 security, SGL boundary, concurrency & exit-attribution regressions)
+            pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+            pem_ftr = "-----END RSA " + "PRIVATE KEY-----"
+            pem_body = "MIIEowIBAAKCAQEA" + "9x7Kp2Mn5Qr8Tz1W"
+            red_pem, lbl_pem = redact_secrets_in_text(f"{pem_hdr}\n{pem_body}\n{pem_ftr}\nafter=ok\n", respect_allowlist=False)
+            env_key = "GEMINI_" + "API_KEY"
+            dyn_val = "AbCdEf12" + "3456GhIj" + "7890KlMn"
+            dyn_dol = "$uper" + "S3cr3t" + "Passw0rd99"
+            red_env, _ = redact_secrets_in_text(f'{env_key}="{dyn_val}"\n', respect_allowlist=False)
+            red_dol, _ = redact_secrets_in_text(f'password="{dyn_dol}"\n', respect_allowlist=False)
+            red_dict = evaluate_secret_output({"result": {"note": "# pragma: allowlist secret", "k": f"{env_key}={dyn_val}"}})
+            sg_wrap = evaluate_secret_gate({"invocationNum": 0, "lastUserInput": f"<USER_REQUEST><CONTEXT_SUMMARY>{dyn_val}</CONTEXT_SUMMARY> {env_key}=\"{dyn_val}\"</USER_REQUEST>"})
+            test("Audit R1o/R1p (v1.0.3): PEM body, prefixed env, $password, dict allowlist & tag-wrap redacted/blocked",
+                 pem_body not in red_pem and pem_ftr not in red_pem and "after=ok" in red_pem and "PEM Private Key" in lbl_pem
+                 and dyn_val not in red_env and dyn_dol not in red_dol
+                 and dyn_val not in red_dict.get("overwriteResult", "") and sg_wrap.get("terminationBehavior") == "terminate",
+                 f"red_pem={red_pem!r} red_dict={red_dict!r} sg={sg_wrap!r}")
+
+            ws_app = ws.parent / "app"
+            (ws_app / ".agents").mkdir(parents=True, exist_ok=True)
+            d_sib = evaluate_gate({"workspacePaths": [str(ws_app)], "toolCall": {"name": "run_command", "args": {"CommandLine": f"rm -rf {(ws.parent / 'app-backup' / 'sub').as_posix()}"}}})
+            d_trav = evaluate_gate({"workspacePaths": [str(ws_app)], "toolCall": {"name": "run_command", "args": {"CommandLine": f"rm -rf {(ws_app / 'a' / 'b' / '..').as_posix()}"}}})
+            d_wrap = evaluate_gate({"workspacePaths": [str(ws_app)], "toolCall": {"name": "run_command", "args": {"CommandLine": f'bash -c "rm -rf {ws_app.as_posix()}"'}}})
+            d_gitc = evaluate_gate({"toolCall": {"name": "run_command", "args": {"CommandLine": "git -c user.name=x push -f origin main"}}})
+            test("Audit R1q (v1.0.3): SGL rejects app-backup FP and blocks .. traversal, bash -c & git -c push",
+                 d_sib.get("decision") == "allow" and d_trav.get("decision") == "force_ask"
+                 and d_wrap.get("decision") == "force_ask" and d_gitc.get("decision") == "force_ask",
+                 f"sib={d_sib} trav={d_trav} wrap={d_wrap} gitc={d_gitc}")
+            r_rel_deep = evaluate_gate({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf ./src/a/b/c"}}, "workspacePaths": [str(ws_app)], "cwd": str(ws_app)})
+            r_parent_esc = evaluate_gate({"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf ../"}}, "workspacePaths": [str(ws_app)], "cwd": str(ws_app)})
+            r_bash_lc = evaluate_gate({"toolCall": {"name": "run_command", "args": {"CommandLine": 'bash -lc "rm -rf /"'}}, "workspacePaths": [str(ws_app)], "cwd": str(ws_app)})
+            r_git_np = evaluate_gate({"toolCall": {"name": "run_command", "args": {"CommandLine": 'git --no-pager -c "user.name=John Doe" push -f origin main'}}, "workspacePaths": [str(ws_app)], "cwd": str(ws_app)})
+            r_git_col = evaluate_gate({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin :main"}}, "workspacePaths": [str(ws_app)], "cwd": str(ws_app)})
+            test("Audit R1q+ (v1.0.3): ./src/a/b/c allowed while ../, bash -lc, --no-pager quoted -c, and :main force_ask",
+                 r_rel_deep.get("decision") == "allow"
+                 and r_parent_esc.get("decision") == "force_ask"
+                 and r_bash_lc.get("decision") == "force_ask"
+                 and r_git_np.get("decision") == "force_ask"
+                 and r_git_col.get("decision") == "force_ask",
+                 f"rel={r_rel_deep} par={r_parent_esc} lc={r_bash_lc} np={r_git_np} col={r_git_col}")
+
+            ooo_blk = _gate("r1s_ooo_pass", edit_steps + [
+                {"type": "PLANNER_RESPONSE", "step_index": 3, "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                    {"name": "read_file", "args": {"Path": "notes.md"}},
+                ]},
+                {"type": "GENERIC", "step_index": 4, "status": "DONE", "content": "notes content"},
+                {"type": "GENERIC", "step_index": 5, "status": "DONE", "exit_code": 0, "content": "1 passed"},
+            ])
+            trav_art = str(art / ".." / "src" / "app.py")
+            conc_log = ws / "conc_bounded.jsonl"
+            import concurrent.futures as _cf
+            with _cf.ThreadPoolExecutor(max_workers=6) as _ex:
+                list(_ex.map(lambda i: append_jsonl_bounded(conc_log, {"i": i, "s": "a\u2028b"}, max_lines=10), range(18)))
+            conc_rows = [json.loads(ln) for ln in conc_log.read_text(encoding="utf-8").split("\n") if ln.strip()]
+            test("Audit R1r/R1s (v1.0.3): OOO passing test allowed, artifact traversal/newline trivial blocked, bounded JSONL safe",
+                 ooo_blk is False and _is_artifact_file(trav_art, str(art)) is False
+                 and _is_trivial_readonly_command("git status\npytest") is False and len(conc_rows) == 10,
+                 f"ooo_blk={ooo_blk} conc={len(conc_rows)}")
+
             # Recovered transient WinError 10054 suppressed once later healthy tool_router entry exists
             recov_err = ws / "recov_hook_errors.jsonl"
             recov_tr = ws / "recov_router.jsonl"
@@ -714,6 +835,7 @@ def test_plugin_topology() -> None:
     test("plugin.json carries name, version, author", bool(plugin.get("name") and plugin.get("version") and plugin.get("author")))
     valid_events = {"PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation", "SessionStart", "Stop"}
     bad_scripts: list[str] = []
+    checked_count = 0
     for hook_name, spec in hooks.items():
         if hook_name in valid_events or not isinstance(spec, dict):
             bad_scripts.append(f"invalid-top-level:{hook_name}")
@@ -722,22 +844,58 @@ def test_plugin_topology() -> None:
             if evt not in valid_events:
                 bad_scripts.append(f"unknown-event:{evt}")
             for b in blocks:
-                for h in b.get("hooks", []):
+                for h in (b.get("hooks") or [b]):
+                    checked_count += 1
                     cmd = h.get("command", "")
                     m = re.search(r"(scripts/[A-Za-z0-9_.-]+\.py)", cmd)
                     if not m or not (PLUGIN_ROOT / m.group(1)).is_file():
                         bad_scripts.append(f"missing-script:{cmd}")
-    test("hooks.json uses valid events and all scripts exist", bad_scripts == [], str(bad_scripts))
+    test(
+        "hooks.json uses valid events and all 9 flat/grouped scripts exist",
+        bad_scripts == [] and checked_count == len(hooks) == 9,
+        f"checked={checked_count} hooks={len(hooks)} bad={bad_scripts}",
+    )
 
 
 def main() -> int:
     is_canary = "--canary" in sys.argv
-    test_protojson_contracts(is_canary)
-    test_sgl_and_secrets(is_canary)
-    test_memory_completion_and_stop(is_canary)
-    if not is_canary:
-        test_tool_router_and_telemetry()
-    test_plugin_topology()
+    env_keys = (
+        "K3_SECRET_GATE",
+        "K3_HOOK_ERROR_LOG",
+        "K3_ROUTER_LOG_PATH",
+        "K3_POST_INV_STATE",
+        "K3_HEARTBEAT_PATH",
+        "K3_TOOL_STEP_ERROR_LOG",
+        "K3_TOOL_ERRORS_SEEN_PATH",
+        "K3_PROSE_LINT_STATE",
+        "K3_SECRET_GATE_PROBE_DIR",
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    os.environ.pop("K3_SECRET_GATE", None)
+    try:
+        with tempfile.TemporaryDirectory() as _suite_tmp:
+            tmp_p = Path(_suite_tmp)
+            os.environ["K3_HOOK_ERROR_LOG"] = str(tmp_p / "suite_hook_errors.jsonl")
+            os.environ["K3_ROUTER_LOG_PATH"] = str(tmp_p / "suite_tool_router.jsonl")
+            os.environ["K3_POST_INV_STATE"] = str(tmp_p / "suite_post_inv_state.json")
+            os.environ["K3_HEARTBEAT_PATH"] = str(tmp_p / "suite_heartbeat.json")
+            os.environ["K3_TOOL_STEP_ERROR_LOG"] = str(tmp_p / "suite_tool_step_errors.jsonl")
+            os.environ["K3_TOOL_ERRORS_SEEN_PATH"] = str(tmp_p / "suite_tool_errors_seen.json")
+            os.environ["K3_PROSE_LINT_STATE"] = str(tmp_p / "suite_prose_lint.json")
+            os.environ["K3_SECRET_GATE_PROBE_DIR"] = str(tmp_p / "suite_probe")
+
+            test_protojson_contracts(is_canary)
+            test_sgl_and_secrets(is_canary)
+            test_memory_completion_and_stop(is_canary)
+            if not is_canary:
+                test_tool_router_and_telemetry()
+            test_plugin_topology()
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     mode = "FAST CANARY (--canary)" if is_canary else "FULL SUITE"
     print(f"\n{'=' * 50}\nMODE: {mode} | TOTAL RESULTS: {passed} passed, {failed} failed out of {passed + failed}")

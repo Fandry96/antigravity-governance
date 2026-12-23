@@ -1,6 +1,6 @@
 ---
 name: pitfall-log
-description: "Self-accumulating failure log. When an operation fails 2+ times with the same error signature, auto-append the lesson to the project's pitfalls.md. On session start, inject pitfalls as context to prevent repeat failures. Use when: repeated failures, extraction errors, API blocks, tool crashes, debugging loops."
+description: "Self-accumulating failure log appending repeat (2+) error lessons to .agents/pitfalls.md for session-start injection. Use for repeat errors, API blocks, or debug loops."
 risk: low
 source: antigravity-governance
 date_added: "2026-05-15"
@@ -102,23 +102,23 @@ For workspace-wide pitfalls:
 - **Root Cause**: `inlinedResponses` are nested in metadata JSON, not accessible via standard SDK job result
 - **Fix**: Use REST API GET on the batch job URL, navigate `metadata.output.inlinedResponses` hierarchy
 - **Context**: batch_parse.py, REST vs SDK divergence
-- **Source**: conversation 4cd673cc
+- **Source**: conversation 00000000
 
 ### [2026-05-15] MCP Server — ECONNREFUSED on port 3000
 - **Root Cause**: 90+ zombie Node.js processes holding ports from previous sessions
-- **Fix**: `taskkill /f /im node.exe` then restart. See `zombie_mitigation.md` KI.
+- **Fix**: `taskkill /f /im node.exe` then restart (or free the specific PID with port diagnostics).
 - **Context**: Windows, all MCP servers affected
-- **Source**: conversation 5cac54e7
+- **Source**: conversation 00000000
 ```
 
 ## Integration Points
 
 | System | How Pitfalls Help |
 |---|---|
-| **Extraction pipeline** (`batch_extract_v3.py`) | Pre-load known safety filter patterns before batch submission |
-| **ADK Forge** (`forge_orchestrator.py`) | Avoid known API error patterns (thinking_config 400s, etc.) |
+| **Batch pipelines** | Pre-load known safety filter and rate-limit patterns before batch submission |
+| **Agent orchestrators** | Avoid known API error patterns (`thinking_level`, schema validation, etc.) |
 | **MCP servers** | Pre-check port availability before startup |
-| **Jules tasks** | Include pitfalls in task context to prevent repeating known CI failures |
+| **Cloud remote-agent tasks** | Include pitfalls in task context to prevent repeating known CI failures |
 
 ## When to Use
 

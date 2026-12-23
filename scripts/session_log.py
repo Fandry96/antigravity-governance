@@ -15,6 +15,7 @@ Input (stdin): JSON with conversationId, workspacePaths, terminationReason, full
 Output (stdout): JSON with empty dict {} or {"decision": "continue", "reason": "..."}.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -75,31 +76,45 @@ try:
         find_unknown_tool_names,
         get_heartbeat_path,
         get_plugin_log_dir,
+        heartbeat_lock,
         merge_heartbeat_fields,
         step_exit_code,
         transcript_has_structured_exit_codes,
     )
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*$")
-    _STRICT_INT_FALLBACK_RE = re.compile(r"^[+-]?\d+$")
+    @contextlib.contextmanager
+    def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: float = 0.004):
+        yield True
+
+    _EXIT_LINE_FALLBACK_RE = re.compile(r"(?aim)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*\r?$")
+    _STRICT_INT_FALLBACK_RE = re.compile(r"^[+-]?\d+$", re.ASCII)
 
     def extract_command_exit_code(content: str) -> int | None:
         m = _EXIT_LINE_FALLBACK_RE.search(str(content or ""))
-        return int(m.group(1)) if m else None
+        if not m:
+            return None
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
 
     def step_exit_code(step: dict, *, structured_transcript: bool = False) -> int | None:
         if not isinstance(step, dict):
             return None
-        raw = step.get("exit_code")
         tr = step.get("toolResult")
+        has_explicit_key = "exit_code" in step or (isinstance(tr, dict) and "exit_code" in tr)
+        raw = step.get("exit_code")
         if raw is None and isinstance(tr, dict):
             raw = tr.get("exit_code")
         if not isinstance(raw, bool) and raw is not None:
             if isinstance(raw, int):
                 return raw
             if isinstance(raw, str) and _STRICT_INT_FALLBACK_RE.fullmatch(raw.strip()):
-                return int(raw.strip())
-        if structured_transcript:
+                try:
+                    return int(raw.strip())
+                except ValueError:
+                    return None
+        if structured_transcript or has_explicit_key:
             return None
         tr_content = tr.get("content") if isinstance(tr, dict) else ""
         content = str(step.get("content") or tr_content or "")
@@ -112,10 +127,10 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
         return []
 
     def get_heartbeat_path(repo_root: Path | None = None) -> Path:
-        return (repo_root or Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())) / ".agents" / "state" / "hook_heartbeat.json"
+        return (repo_root or (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())) / ".agents" / "state" / "hook_heartbeat.json"
 
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
-        return (repo_root or Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())) / ".agents" / "logs"
+        return (repo_root or (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())) / ".agents" / "logs"
 
     def merge_heartbeat_fields(hb_path: Path | str, updates: dict, defaults: dict | None = None, max_retries: int = 60) -> dict:
         return {}
@@ -135,9 +150,6 @@ CODE_EXTENSIONS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".ps1", ".sh",
     ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".java", ".kt", ".cs",
 }
-EXEMPT_EXTENSIONS = {
-    ".md", ".txt", ".json", ".yaml", ".yml"
-}
 EDIT_TOOLS = {
     "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file"
 }
@@ -147,29 +159,17 @@ def _is_artifact_file(target: str, artifact_dir: str) -> bool:
     if not target:
         return False
     norm_target = target.replace("\\", "/").lower()
-    if ".gemini/antigravity/artifacts" in norm_target:
+    if ".gemini/antigravity/artifacts" in norm_target and "/../" not in norm_target:
         return True
     if artifact_dir:
-        norm_art = artifact_dir.replace("\\", "/").rstrip("/").lower()
-        if norm_target.startswith(norm_art + "/") or norm_target == norm_art:
-            return True
         try:
             art_p = Path(artifact_dir).resolve()
             tgt_p = Path(target).resolve()
-            if art_p == tgt_p or art_p in tgt_p.parents:
+            if art_p == tgt_p or tgt_p.is_relative_to(art_p):
                 return True
         except Exception:
             pass
     return False
-
-
-def _extract_tool_call(step: dict) -> tuple[str, dict]:
-    tc = step.get("toolCall")
-    if isinstance(tc, dict):
-        return str(tc.get("name", "") or ""), tc.get("args") if isinstance(tc.get("args"), dict) else {}
-    name = step.get("name") or step.get("tool") or step.get("toolName") or ""
-    args = step.get("args") or {}
-    return str(name), args if isinstance(args, dict) else {}
 
 
 _TRIVIAL_CMD_SEG_RE = re.compile(
@@ -188,13 +188,13 @@ def _is_trivial_readonly_command(cmd: str) -> bool:
     """Returns True if a command is purely status/inspection and cannot verify code edits."""
     if not cmd or not cmd.strip():
         return False
-    segments = [seg.strip() for seg in re.split(r"&&|\|\||;", cmd) if seg.strip()]
+    segments = [seg.strip() for seg in re.split(r"&&|\|\||;|\r?\n", cmd) if seg.strip()]
     if not segments:
         return False
     return all(bool(_TRIVIAL_CMD_SEG_RE.search(seg)) for seg in segments)
 
 
-def _check_subsequent_verification(subsequent_steps: list[dict]) -> bool:
+def _check_subsequent_verification(subsequent_steps: list[dict], *, structured_hint: bool | None = None) -> bool:
     """
     Returns True if subsequent steps contain a successful non-trivial run_command verification.
     Prefers structured `exit_code` on GENERIC run_command results (immune to agy v1.6.1
@@ -203,16 +203,17 @@ def _check_subsequent_verification(subsequent_steps: list[dict]) -> bool:
     Trivial inspection commands (git status/diff/log, ls, echo) neither verify an edit nor clear a prior failure.
     """
     last_outcome = None
-    structured = transcript_has_structured_exit_codes(subsequent_steps)
+    structured = transcript_has_structured_exit_codes(subsequent_steps) if structured_hint is None else structured_hint
     pending_cmds: list[str] = []
     pending_tools: list[tuple[str, str]] = []
+    batch_all_run_cmd = False
 
     for s in subsequent_steps:
         if not isinstance(s, dict):
             continue
 
         stype = s.get("type")
-        if stype == "PLANNER_RESPONSE":
+        if stype in ("PLANNER_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"):
             pending_tools = []
             pending_cmds = []
             for tname, targs in _iter_step_tool_calls(s):
@@ -220,9 +221,10 @@ def _check_subsequent_verification(subsequent_steps: list[dict]) -> bool:
                 pending_tools.append((tname, cmd))
                 if tname == "run_command":
                     pending_cmds.append(cmd)
+            batch_all_run_cmd = bool(pending_tools) and all(t == "run_command" for t, _ in pending_tools)
             continue
 
-        if stype == "GENERIC":
+        if stype in ("GENERIC", "CORTEX_STEP_TYPE_GENERIC"):
             struct_code = step_exit_code(s, structured_transcript=True)
             tr = s.get("toolResult")
             status = str(s.get("status") or (tr.get("status") if isinstance(tr, dict) else "") or "").strip().upper()
@@ -236,15 +238,16 @@ def _check_subsequent_verification(subsequent_steps: list[dict]) -> bool:
                 else:
                     last_outcome = False
             elif tname == "run_command":
-                if pending_cmds:
+                allow_unstruct = (not structured) or batch_all_run_cmd
+                if allow_unstruct and pending_cmds:
                     pending_cmds.pop(0)
                 if status in ("FAILED", "ERROR"):
                     last_outcome = False
-                else:
+                elif allow_unstruct:
                     txt_code = step_exit_code(s, structured_transcript=False)
                     if txt_code is not None:
                         if txt_code == 0:
-                            if not structured and not _is_trivial_readonly_command(pos_cmd):
+                            if not structured and pos_cmd and not _is_trivial_readonly_command(pos_cmd):
                                 last_outcome = True
                         else:
                             last_outcome = False
@@ -375,44 +378,57 @@ def _evaluate_edit_to_test_gate(
 
         # Check if a subsequent run_command completed with verified success
         subsequent_steps = turn_steps[last_edit_idx + 1 :]
-        has_subsequent_test = _check_subsequent_verification(subsequent_steps)
+        has_subsequent_test = _check_subsequent_verification(
+            subsequent_steps,
+            structured_hint=transcript_has_structured_exit_codes(turn_steps),
+        )
 
         if has_subsequent_test:
             return {}, False
 
         # Unverified code edit detected — evaluate 1-shot circuit breaker
-        conversation_id = payload.get("conversationId", "unknown") or "unknown"
+        conversation_id = str(payload.get("conversationId") or "unknown")
         step_edit = last_edit["step_idx"]
         cb_key = f"{conversation_id}:{step_edit}"
 
         ack_file_arg = ack_file or payload.get("ackFilePath") or payload.get("ack_file")
         ack_path = Path(ack_file_arg) if ack_file_arg else (get_plugin_log_dir(ws_root) / "edit_test_gate_ack.json")
 
-        acks = {}
-        if ack_path.exists():
+        with heartbeat_lock(ack_path) as acquired:
+            if not acquired:
+                log_hook_error("session_log", TimeoutError("heartbeat_lock contention"), f"edit_test_gate_ack:{ack_path}")
+                return {}, False
+            acks = {}
+            if ack_path.exists():
+                try:
+                    content = ack_path.read_text(encoding="utf-8")
+                    if content.strip():
+                        loaded = json.loads(content)
+                        if isinstance(loaded, dict):
+                            acks = loaded
+                except Exception as e:
+                    log_hook_error("session_log", e, "load_ack_file")
+                    acks = {}
+
+            if cb_key in acks:
+                # Circuit breaker open: 1-shot warning already fired for this edit step -> allow termination
+                return {}, False
+
+            # First encounter of this unverified edit step -> persist key (bounded to 200) and block stop
+            acks[cb_key] = {
+                "target": last_edit["target"],
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            if len(acks) > 200:
+                items = sorted(
+                    acks.items(),
+                    key=lambda kv: kv[1].get("timestamp", "") if isinstance(kv[1], dict) else "",
+                )[-200:]
+                acks = dict(items)
             try:
-                content = ack_path.read_text(encoding="utf-8")
-                if content.strip():
-                    loaded = json.loads(content)
-                    if isinstance(loaded, dict):
-                        acks = loaded
+                atomic_write_json(ack_path, acks)
             except Exception as e:
-                log_hook_error("session_log", e, "load_ack_file")
-                acks = {}
-
-        if cb_key in acks:
-            # Circuit breaker open: 1-shot warning already fired for this edit step -> allow termination
-            return {}, False
-
-        # First encounter of this unverified edit step -> persist key and block stop
-        acks[cb_key] = {
-            "target": last_edit["target"],
-            "timestamp": datetime.now().isoformat()
-        }
-        try:
-            atomic_write_json(ack_path, acks)
-        except Exception as e:
-            log_hook_error("session_log", e, "save_ack_file")
+                log_hook_error("session_log", e, "save_ack_file")
 
         target = last_edit["target"]
         reason = (
@@ -434,25 +450,33 @@ def _record_tool_name_drift(payload: dict, ws_root: Path) -> None:
         if not unknown:
             return
         hb_path = get_heartbeat_path(ws_root)
-        existing: dict = {}
-        try:
-            loaded = json.loads(hb_path.read_text(encoding="utf-8")) if hb_path.is_file() else {}
-            raw_drift = loaded.get("tool_name_drift") if isinstance(loaded, dict) else None
+        with heartbeat_lock(hb_path) as acquired:
+            if not acquired:
+                log_hook_error("session_log", TimeoutError("heartbeat_lock contention"), f"record_tool_name_drift:{hb_path}")
+                return
+            loaded: dict = {}
+            if hb_path.is_file():
+                try:
+                    raw = json.loads(hb_path.read_text(encoding="utf-8"))
+                    loaded = raw if isinstance(raw, dict) else {}
+                except Exception:
+                    return
+            raw_drift = loaded.get("tool_name_drift")
             if isinstance(raw_drift, dict):
                 existing = raw_drift
             elif isinstance(raw_drift, list):
                 existing = {"names": raw_drift}
-        except Exception:
-            existing = {}
-        names = sorted(set(existing.get("names") or []) | set(unknown))
-        merge_heartbeat_fields(hb_path, {
-            "tool_name_drift": {
+            else:
+                existing = {}
+            names = sorted(set(existing.get("names") or []) | set(unknown))
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            loaded["tool_name_drift"] = {
                 "names": names,
-                "first_seen": existing.get("first_seen") or datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "last_seen": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "first_seen": existing.get("first_seen") or now_iso,
+                "last_seen": now_iso,
                 "conversation_id": str(payload.get("conversationId") or "unknown"),
             }
-        })
+            atomic_write_json(hb_path, loaded)
     except Exception as exc:
         log_hook_error("session_log", exc, "record_tool_name_drift")
 
@@ -476,7 +500,7 @@ def log_session(payload: dict, ack_file: Path | str | None = None) -> dict:
         if p0.exists() and p0.is_dir():
             ws_root = p0
     if not ws_root:
-        ws_root = Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())
+        ws_root = (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())
 
     # Layer A2.1: Update per-hook heartbeat and last_stop_ts in hook_heartbeat.json
     record_heartbeat("session_log", "Stop", repo_root=ws_root)
@@ -504,15 +528,16 @@ def log_session(payload: dict, ack_file: Path | str | None = None) -> dict:
         time_str = now.strftime("%H:%M")
         log_file = logs_dir / f"{date_str}.md"
 
-        if not log_file.exists():
-            log_file.write_text(f"# Daily Log — {date_str}\n\n", encoding="utf-8")
+        with heartbeat_lock(log_file):
+            if not log_file.exists():
+                log_file.write_text(f"# Daily Log — {date_str}\n\n", encoding="utf-8")
 
-        cid_short = conversation_id[:8] if conversation_id else "unknown"
-        root_suffix = f", root: {root_conversation_id[:8]}" if root_conversation_id and root_conversation_id != conversation_id else ""
-        entry = f"- [{time_str}] session ended: {termination_reason} (id: {cid_short}{root_suffix})\n"
+            cid_short = str(conversation_id or "unknown")[:8]
+            root_suffix = f", root: {root_conversation_id[:8]}" if root_conversation_id and root_conversation_id != str(conversation_id) else ""
+            entry = f"- [{time_str}] session ended: {termination_reason} (id: {cid_short}{root_suffix})\n"
 
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(entry)
+            with open(log_file, "a", encoding="utf-8", newline="\n") as f:
+                f.write(entry)
     except Exception as exc:
         log_hook_error("session_log", exc, "append_daily_log")
 

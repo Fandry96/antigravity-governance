@@ -31,8 +31,10 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path.cwd()
-VERSION_HDR = re.compile(r"\[(v\d+\.\d+\.\d+)\]\(")
+REPO = Path(__file__).resolve().parents[2]
+if not (REPO / ".agents" / "claims").is_dir():
+    REPO = Path.cwd()
+SECTION_HDR = re.compile(r"^(?:#+\s*)?\[(v\d+\.\d+\.\d+)\]\(")
 TRANS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
                        "\u2013": "-", "\u2014": "-", "\u00a0": " "})
 
@@ -47,15 +49,23 @@ def resolve(p: str, base: Path) -> Path:
     return path if path.is_absolute() else (base / path)
 
 
-def version_at(text_norm: str, idx: int) -> str | None:
-    """Release section containing offset idx (sections start at '[vX.Y.Z](')."""
-    best = None
-    for m in VERSION_HDR.finditer(text_norm):
-        if m.start() <= idx:
-            best = m.group(1)
+def parse_sections(raw_text: str) -> list[tuple[str | None, str]]:
+    """Splits raw markdown into [(version_or_None, norm(section_body)), ...] on SECTION_HDR lines."""
+    sections: list[tuple[str | None, str]] = []
+    cur_ver: str | None = None
+    buf: list[str] = []
+    for raw_line in raw_text.splitlines():
+        m_ver = SECTION_HDR.match(raw_line.strip())
+        if m_ver:
+            if buf:
+                sections.append((cur_ver, norm("\n".join(buf))))
+            cur_ver = m_ver.group(1)
+            buf = [raw_line]
         else:
-            break
-    return best
+            buf.append(raw_line)
+    if buf:
+        sections.append((cur_ver, norm("\n".join(buf))))
+    return sections
 
 
 def extract_source_items(raw_text: str, line_rx: re.Pattern[str]) -> list[tuple[str | None, str, str]]:
@@ -64,7 +74,7 @@ def extract_source_items(raw_text: str, line_rx: re.Pattern[str]) -> list[tuple[
     items: list[tuple[str | None, str, str]] = []
     for raw_line in raw_text.splitlines():
         stripped = raw_line.strip()
-        m_ver = VERSION_HDR.match(stripped)
+        m_ver = SECTION_HDR.match(stripped)
         if m_ver:
             cur_ver = m_ver.group(1)
             continue
@@ -73,22 +83,32 @@ def extract_source_items(raw_text: str, line_rx: re.Pattern[str]) -> list[tuple[
     return items
 
 
+def _has_version_token(text: str, ver: str) -> bool:
+    return bool(re.search(rf"(?<![A-Za-z0-9_.]){re.escape(ver)}(?!\d)", text))
+
+
 def main(argv: list[str]) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0
     ledgers = [Path(a) for a in argv] or sorted((REPO / ".agents" / "claims").glob("*.claims.json"))
     if not ledgers:
         print("No ledgers found.", file=sys.stderr)
         return 2
     total = failed = 0
     for ledger in ledgers:
-        cfg = json.loads(ledger.read_text(encoding="utf-8"))
-        base = ledger.parent
         try:
-            src = {k: norm(resolve(v, base).read_text(encoding="utf-8")) for k, v in cfg["sources"].items()}
+            cfg = json.loads(ledger.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                raise ValueError("ledger root must be a JSON object")
+            base = ledger.parent
             src_raw = {k: resolve(v, base).read_text(encoding="utf-8") for k, v in cfg["sources"].items()}
+            src = {k: norm(v) for k, v in src_raw.items()}
+            src_sections = {k: parse_sections(v) for k, v in src_raw.items()}
             doc = {k: norm(resolve(v, base).read_text(encoding="utf-8")) for k, v in cfg["docs"].items()}
-        except (KeyError, OSError) as e:
+        except (KeyError, OSError, ValueError, TypeError, json.JSONDecodeError) as e:
             print(f"[CONFIG] {ledger.name}: {e}", file=sys.stderr)
             return 2
         print(f"=== {ledger.name} ===")
@@ -98,41 +118,76 @@ def main(argv: list[str]) -> int:
         for c in cfg.get("claims", []):
             total += 1
             errs = []
-            d, q = norm(c["doc_text"]), norm(c["quote"])
-            if d not in doc[c["doc"]]:
+            try:
+                doc_key = c["doc"]
+                src_key = c["source"]
+                doc_raw = c["doc_text"]
+                q_raw = c["quote"]
+                doc_norm = doc[doc_key]
+                src_norm = src[src_key]
+                sections = src_sections[src_key]
+            except (KeyError, TypeError) as e:
+                print(f"[CONFIG] {ledger.name} claim {c!r}: {e}", file=sys.stderr)
+                return 2
+            d, q = norm(doc_raw), norm(q_raw)
+            if not d:
+                errs.append("doc_text is empty")
+            elif d not in doc_norm:
                 errs.append("doc_text not found in doc")
-            qi = src[c["source"]].find(q)
-            if qi < 0:
-                errs.append("quote NOT verbatim in source")
+            if not q:
+                errs.append("quote is empty")
+                qi = -1
+            else:
+                qi = src_norm.find(q)
+                if qi < 0:
+                    errs.append("quote NOT verbatim in source")
             ver = c.get("version")
             if ver:
-                if ver not in c["doc_text"]:
+                if not _has_version_token(doc_raw, ver):
                     errs.append(f"version {ver} missing from doc_text")
                 if qi >= 0:
-                    actual = version_at(src[c["source"]], qi)
-                    if actual != ver:
-                        errs.append(f"quote is in {actual} section, not {ver}")
+                    in_ver = any(s_ver == ver and q in s_body for s_ver, s_body in sections)
+                    if not in_ver:
+                        found_vers = sorted({s_ver or "unversioned" for s_ver, s_body in sections if q in s_body})
+                        errs.append(f"quote is in {found_vers} section(s), not {ver}")
             if not errs:
-                passing_by_source.setdefault(c["source"], []).append((ver, q))
+                passing_by_source.setdefault(src_key, []).append((ver, q))
             status = "FAIL" if errs else "PASS"
             failed += bool(errs)
             print(f"  [{status}] {c['id']}" + (f"  -> {'; '.join(errs)}" if errs else ""))
 
         for f in cfg.get("forbid", []):
             total += 1
-            hit = norm(f["text"]) in doc[f["doc"]]
+            try:
+                doc_norm = doc[f["doc"]]
+                needle = norm(f["text"])
+            except (KeyError, TypeError) as e:
+                print(f"[CONFIG] {ledger.name} forbid {f!r}: {e}", file=sys.stderr)
+                return 2
+            if not needle:
+                print(f"[CONFIG] {ledger.name} forbid {f.get('id')}: empty text", file=sys.stderr)
+                return 2
+            if f.get("case_insensitive"):
+                hit = needle.lower() in doc_norm.lower()
+            else:
+                hit = needle in doc_norm
             failed += hit
             print(f"  [{'FAIL' if hit else 'PASS'}] forbid:{f['id']} '{f['text']}'" + (f"  -> present ({f.get('why','')})" if hit else ""))
 
         for dv in cfg.get("derive", []):
             total += 1
-            rx = re.compile(dv["after_line_matching"])
-            lines = [l.strip() for l in src_raw[dv["source"]].splitlines()]
+            try:
+                rx = re.compile(dv["after_line_matching"])
+                lines = [l.strip() for l in src_raw[dv["source"]].splitlines()]
+                target_doc = doc[dv["doc"]]
+            except (KeyError, TypeError, re.error) as e:
+                print(f"[CONFIG] {ledger.name} derive {dv!r}: {e}", file=sys.stderr)
+                return 2
             items = [lines[i + 1] for i, l in enumerate(lines[:-1]) if rx.match(l) and lines[i + 1]]
             errs = []
             if "expect_count" in dv and len(items) != dv["expect_count"]:
                 errs.append(f"extractor found {len(items)} items, expected {dv['expect_count']}")
-            missing = [it for it in items if norm(it) not in doc[dv["doc"]]]
+            missing = [it for it in items if norm(it) not in target_doc]
             if missing:
                 errs.append(f"missing in doc: {missing}")
             failed += bool(errs)
@@ -140,9 +195,13 @@ def main(argv: list[str]) -> int:
 
         for cov in cfg.get("coverage", []):
             total += 1
-            line_rx = re.compile(cov["line_matching"])
-            bullets = extract_source_items(src_raw[cov["source"]], line_rx)
-            errs: list[str] = []
+            try:
+                line_rx = re.compile(cov["line_matching"])
+                bullets = extract_source_items(src_raw[cov["source"]], line_rx)
+            except (KeyError, TypeError, re.error) as e:
+                print(f"[CONFIG] {ledger.name} coverage {cov!r}: {e}", file=sys.stderr)
+                return 2
+            errs = []
             if "expect_count" in cov and len(bullets) != cov["expect_count"]:
                 errs.append(f"extractor found {len(bullets)} items, expected {cov['expect_count']}")
 
@@ -151,10 +210,13 @@ def main(argv: list[str]) -> int:
                 ex_q = norm(ex.get("quote", ""))
                 ex_ver = ex.get("version")
                 ex_reason = str(ex.get("reason", "")).strip()
-                if not ex_q or not ex_reason:
-                    errs.append(f"exempt[{idx}] missing quote or reason")
+                if not ex_q or len(ex_reason) < 10:
+                    errs.append(f"exempt[{idx}] missing quote or reason (<10 chars)")
                     continue
-                matched_vers = [b_ver for b_ver, _, b_norm in bullets if ex_q in b_norm]
+                matched_vers = [
+                    b_ver for b_ver, _, b_norm in bullets
+                    if ex_q in b_norm and (ex_ver is None or b_ver == ex_ver)
+                ]
                 if not matched_vers:
                     errs.append(f"exempt[{idx}] quote NOT verbatim in extracted items: '{ex.get('quote','')[:50]}'")
                     continue

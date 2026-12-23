@@ -27,5 +27,28 @@
       "doc": "quickref",
       "text": "\"decision\": \"block\""
     }
+  ],
+  "derive": [
+    {
+      "id": "first-supported-event",
+      "source": "spec",
+      "doc": "quickref",
+      "after_line_matching": "^Supported lifecycle event:$",
+      "expect_count": 1
+    }
+  ],
+  "coverage": [
+    {
+      "id": "spec-bullets",
+      "source": "spec",
+      "line_matching": "^- (?:PreToolUse|PostToolUse|PreInvocation)",
+      "expect_count": 3,
+      "exempt": [
+        {
+          "quote": "PreInvocation secret_gate returns terminationBehavior: \"terminate\"",
+          "reason": "Covered in dedicated secret_gate section of README.md"
+        }
+      ]
+    }
   ]
 }

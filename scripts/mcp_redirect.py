@@ -23,15 +23,25 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 try:
-    from _hook_io import REPO_ROOT, get_plugin_log_dir, log_hook_error, record_heartbeat
+    from _hook_io import REPO_ROOT, append_jsonl_bounded, get_plugin_log_dir, log_hook_error, record_heartbeat
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    REPO_ROOT = Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())
+    REPO_ROOT = (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
         return (repo_root or REPO_ROOT) / ".agents" / "logs"
+    def append_jsonl_bounded(path: Path | str, record: dict, max_lines: int = 1000, *, log_errors: bool = True) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(record, ensure_ascii=True) + "\n")
     def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
         pass
     def record_heartbeat(hook_name: str, event: str, **kwargs) -> dict:
         return {}
+
+try:
+    from secret_gate import redact_secrets_in_text
+except Exception:
+    redact_secrets_in_text = None
 
 LOG_FILE = REPO_ROOT / ".agents" / "logs" / "mcp_redirect.jsonl"
 ALLOW = {"decision": "allow"}
@@ -145,18 +155,22 @@ def evaluate_redirect(payload: dict, log_file: Path | None = None) -> dict:
         m = re.search(r"brain[/\\]([0-9a-fA-F-]{36})", tp)
         if m:
             conv_id = m.group(1)
+    safe_cmd = cmd[:500]
+    if redact_secrets_in_text is not None:
+        try:
+            safe_cmd, _ = redact_secrets_in_text(safe_cmd, respect_allowlist=False)
+        except Exception:
+            safe_cmd = "[REDACTED:ERROR]"
     rec = {
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "conv": conv_id,
         "root_conv": str(payload.get("rootConversationId") or ""),
-        "command": cmd[:500],
+        "command": safe_cmd,
         "suggested_tool": tool_name,
         "call_json": call_json,
     }
     try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl_bounded(log_file, rec, max_lines=1000)
     except Exception as exc:
         log_hook_error("mcp_redirect", exc, "write_redirect_log")
     hint = f"[K3 MCP REDIRECT] Prefer {tool_name} over raw shell: {call_json}"

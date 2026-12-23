@@ -19,11 +19,16 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 try:
-    from _hook_io import REPO_ROOT, get_plugin_log_dir, log_hook_error, record_heartbeat
+    from _hook_io import REPO_ROOT, append_jsonl_bounded, get_plugin_log_dir, log_hook_error, record_heartbeat
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    REPO_ROOT = Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())
+    REPO_ROOT = (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
         return (repo_root or REPO_ROOT) / ".agents" / "logs"
+    def append_jsonl_bounded(path: Path | str, record: dict, max_lines: int = 1000, *, log_errors: bool = True) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(record, ensure_ascii=True) + "\n")
     def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
         pass
     def record_heartbeat(hook_name: str, event: str, **kwargs) -> dict:
@@ -101,9 +106,7 @@ def evaluate_skill_open(payload: dict, log_file: Path | None = None) -> dict:
         "path": path_str.replace("\\", "/"),
     }
     try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl_bounded(log_file, rec, max_lines=1000)
     except Exception as exc:
         log_hook_error("skill_open_logger", exc, "write_skill_open_log")
     return dict(ALLOW)

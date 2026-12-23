@@ -10,8 +10,10 @@ Intercepts proposed tool calls before execution and enforces hard boundaries:
 - ALLOW: Standard development operations, acknowledged God Nodes, and verified edits.
 """
 
+import contextlib
 import json
 import os
+import posixpath
 import re
 import sys
 from datetime import datetime, timezone
@@ -28,10 +30,14 @@ try:
         _iter_step_tool_calls,
         atomic_write_json,
         get_plugin_log_dir,
+        heartbeat_lock,
         log_hook_error,
         record_heartbeat,
     )
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
+    @contextlib.contextmanager
+    def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: float = 0.004):
+        yield True
     def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
         pass
     def record_heartbeat(hook_name: str, event: str, **kwargs) -> dict:
@@ -170,7 +176,7 @@ def _lookup_god_node(norm_path: str, god_nodes: dict) -> tuple[str | None, dict 
             k_low = k.replace("\\", "/").lstrip("./").lower()
             if k_low == norm_low:
                 return k, v
-    # 3. Path suffix match (e.g. "tool_router.py" -> ".agents/plugins/k3-governance/scripts/tool_router.py")
+    # 3. Path suffix match (e.g. "tool_router.py" -> "scripts/tool_router.py")
     for k, v in god_nodes.items():
         if not isinstance(v, dict):
             continue
@@ -220,8 +226,10 @@ def _check_transcript_verified(transcript_path: str, target_path: str, callers: 
     caller_names = [Path(c).name for c in callers] if callers else []
 
     try:
-        with open(tp, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+        tp_size = tp.stat().st_size
+        with open(tp, "rb") as f:
+            f.seek(max(0, tp_size - 524_288))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
     except Exception as e:
         log_hook_error("sgl_gate", e, "read_transcript")
         return False
@@ -233,46 +241,33 @@ def _check_transcript_verified(transcript_path: str, target_path: str, callers: 
         try:
             step = json.loads(line_str)
         except Exception:
-            step = None
+            continue
 
         if isinstance(step, dict):
-            matched = False
             for tool_name, args in _iter_step_tool_calls(step):
-                matched = True
+                args_str = json.dumps(args, ensure_ascii=False)
                 # 1. view_file / read_file targeting target_path, target_name, or any downstream caller
                 if "view_file" in tool_name or "read_file" in tool_name:
-                    args_target = _extract_target_path(args)
-                    args_str = json.dumps(args)
-                    if (target_path in args_target or
-                            target_name in args_target or
-                            target_path in args_str or
-                            target_name in args_str or
-                            any(c in args_target or c in args_str for c in callers) or
-                            any(cn in args_target or cn in args_str for cn in caller_names)):
+                    args_target = _extract_target_path(args).replace("\\", "/")
+                    norm_tp = target_path.replace("\\", "/")
+                    if (norm_tp in args_target or
+                            norm_tp in args_str or
+                            (bool(args_target) and target_name == Path(args_target).name) or
+                            any(c.replace("\\", "/") in args_target or c.replace("\\", "/") in args_str for c in callers) or
+                            (bool(args_target) and any(cn == Path(args_target).name for cn in caller_names))):
                         return True
 
-                # 2. graphify MCP tool query mentioning target or stem
+                # 2. graphify MCP tool query mentioning target or stem in THIS tool call's args
                 server = str(args.get("ServerName") or "")
                 mcp_tool = str(args.get("ToolName") or "")
                 if "graphify" in tool_name or "graphify" in server or mcp_tool in {"query_graph", "get_neighbors", "get_node", "god_nodes"}:
-                    if target_name in line_str or target_stem in line_str or target_path in line_str:
+                    if target_name in args_str or target_stem in args_str or target_path in args_str:
                         return True
 
-                # 3. k3-mrl-memory / mrl_search mentioning target or stem
+                # 3. k3-mrl-memory / mrl_search mentioning target or stem in THIS tool call's args
                 if "mrl_search" in tool_name or "mrl_search" in mcp_tool or "k3-mrl-memory" in server:
-                    if target_name in line_str or target_stem in line_str or target_path in line_str:
+                    if target_name in args_str or target_stem in args_str or target_path in args_str:
                         return True
-
-            if not matched:
-                if ("view_file" in line_str or "read_file" in line_str) and (target_name in line_str or any(cn in line_str for cn in caller_names)):
-                    return True
-                if ("graphify" in line_str or "mrl_search" in line_str) and (target_name in line_str or target_stem in line_str):
-                    return True
-        else:
-            if ("view_file" in line_str or "read_file" in line_str) and (target_name in line_str or any(cn in line_str for cn in caller_names)):
-                return True
-            if ("graphify" in line_str or "mrl_search" in line_str) and (target_name in line_str or target_stem in line_str):
-                return True
 
     return False
 
@@ -293,11 +288,13 @@ _BASE64_TO_EXEC_RE = re.compile(
 )
 _CREDENTIAL_ACCESS_RE = re.compile(
     r"(?:"
-    r"[~/$\\]\.ssh[/\\](?!known_hosts\b|config\b|[^\s\x22\x27/\\]+\.pub\b)id_[a-z0-9_]+"
-    r"|\b(?:tar|zip|7z|7za|cp|scp|rsync|Copy-Item|Compress-Archive)\b[^\n]*[~/$\\]\.ssh(?:[/\\]|\s|[\x22\x27]|$)"
-    r"|[~/$\\]\.aws[/\\]credentials\b"
+    r"(?:^|[\s\x22\x27/~$\\])\.ssh[/\\](?!known_hosts\b|config\b|[^\s\x22\x27/\\]+\.pub\b)(?:id_[a-z0-9_]+|[^\s\x22\x27/\\]+\.(?:pem|key))"
+    r"|\b(?:tar|zip|7z|7za|cp|scp|rsync|Copy-Item|Compress-Archive)\b[^\n]*(?:^|[\s\x22\x27/~$\\])\.ssh(?:[/\\]|\s|[\x22\x27]|$)"
+    r"|(?:^|[\s\x22\x27/~$\\])\.aws[/\\]credentials\b"
     r"|\bapplication_default_credentials\.json\b"
-    r"|\bantigravity-oauth-token\b"
+    r"|\bantigravity-(?:oauth-token|accounts\.json)\b"
+    r"|\b(?:credentials\.db|access_tokens\.db)\b"
+    r"|(?:^|[\s\x22\x27/\\])\.env(?:\.local|\.production)?(?=$|[\s\x22\x27&|;,])"
     r"|[~/$\\](?:\.netrc|_netrc|\.git-credentials|\.pypirc)\b"
     r"|[~/$\\]\.config[/\\]gh[/\\]hosts\.yml\b"
     r"|[~/$\\]\.kube[/\\]config\b"
@@ -318,9 +315,13 @@ _PROTECTED_BRANCHES = frozenset({"main", "master", "production", "release"})
 
 
 def _is_protected_git_force_push(cmd: str) -> bool:
-    """Returns True if cmd force-pushes or mirror-pushes to a protected/implicit branch."""
+    """Returns True if cmd force-pushes, mirror-pushes, or deletes a protected/implicit branch."""
     for seg in re.split(r"&&|\|\||;|\n", cmd):
-        m = re.search(r"\bgit\s+(?:-[Cc]\s+\S+\s+)*push\b(.*)$", seg.strip(), re.IGNORECASE)
+        m = re.search(
+            r"\bgit\s+(?:(?:--no-pager|-P|-[Cc]\s+(?:\"[^\"]*\"|'[^']*'|\S+)|--git-dir(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)|--work-tree(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+))\s+)*push\b(.*)$",
+            seg.strip(),
+            re.IGNORECASE,
+        )
         if not m:
             continue
         rest_tokens = [tok.strip("\x22\x27") for tok in m.group(1).split() if tok.strip("\x22\x27")]
@@ -332,31 +333,37 @@ def _is_protected_git_force_push(cmd: str) -> bool:
             or (tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:])
             for tok in rest_tokens
         )
+        has_delete_flag = any(tok in ("-d", "--delete") for tok in rest_tokens)
         pos_args = [tok for tok in rest_tokens if not tok.startswith("-")]
         has_plus_ref = any(tok.startswith("+") and len(tok) > 1 for tok in pos_args)
-        if not has_force_flag and not has_plus_ref:
+        has_colon_del = any(tok.startswith(":") and len(tok) > 1 for tok in pos_args[1:])
+        if not has_force_flag and not has_plus_ref and not has_delete_flag and not has_colon_del:
             continue
         if len(pos_args) < 2:
             return True
         for ref in pos_args[1:]:
+            is_del_ref = has_delete_flag or (ref.startswith(":") and len(ref) > 1)
             dst = ref.lstrip("+").split(":")[-1]
             if dst.startswith("refs/heads/"):
                 dst = dst[len("refs/heads/"):]
-            if dst.lower() in _PROTECTED_BRANCHES:
+            if dst.lower() in _PROTECTED_BRANCHES and (has_force_flag or has_plus_ref or is_del_ref):
+                return True
+            if (has_force_flag or has_plus_ref) and dst.upper() == "HEAD":
                 return True
     return False
 
 
 _SOUL_LOCK_MUTATION_RE = re.compile(
-    r"(?:>>?|\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Rename-Item|Copy-Item|"
-    r"del|erase|rm|mv|ri|rd|rmdir|tee|truncate|chmod|chown|touch)\b|"
-    r"\bsed\s+-i|\b(?:python3?|py|node|pwsh(?:\.exe)?|powershell(?:\.exe)?|bash|sh|cmd(?:\.exe)?)\b)",
+    r"(?:>>?|\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Rename-Item|Copy-Item|New-Item|ni|"
+    r"del|erase|rm|mv|cp|copy|robocopy|xcopy|install|ln|dd|rsync|patch|ri|rd|rmdir|tee|truncate|chmod|chown|touch)\b|"
+    r"\bgit\s+(?:checkout\s+--|restore)\b|\b(?:sed|perl)\s+-i|\bcurl\b[^\n]*\s-o\b|\bwget\b[^\n]*\s-O\b|"
+    r"\b(?:python(?:\d+(?:\.\d+)*)?|py|node|pwsh(?:\.exe)?|powershell(?:\.exe)?|bash|sh|cmd(?:\.exe)?)\b)",
     re.IGNORECASE,
 )
 
 
 def _extract_recursive_delete_targets(cmd: str) -> list[str]:
-    """Extracts candidate path targets from recursive deletion segments regardless of flag order."""
+    """Extracts candidate path targets from recursive deletion segments, unwrapping common shells."""
     targets: list[str] = []
     for seg in re.split(r"&&|\|\||;|\n|\|", cmd):
         s = seg.strip()
@@ -365,8 +372,49 @@ def _extract_recursive_delete_targets(cmd: str) -> list[str]:
         raw_tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', s)
         if not raw_tokens:
             continue
+        # Unwrap leading sudo/env/xargs/shell wrappers
+        while raw_tokens:
+            head = Path(raw_tokens[0].strip("\x22\x27")).name.lower()
+            if head == "sudo":
+                raw_tokens = raw_tokens[1:]
+                continue
+            if head == "env":
+                idx = 1
+                while idx < len(raw_tokens) and ("=" in raw_tokens[idx] or raw_tokens[idx].startswith("-")):
+                    idx += 1
+                raw_tokens = raw_tokens[idx:]
+                continue
+            if head == "xargs":
+                idx = 1
+                while idx < len(raw_tokens) and raw_tokens[idx].startswith("-"):
+                    idx += 1
+                raw_tokens = raw_tokens[idx:]
+                continue
+            if head in ("bash", "sh", "zsh", "dash", "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe"):
+                flag_idx = next(
+                    (
+                        i for i, t in enumerate(raw_tokens[1:], 1)
+                        if bool(re.fullmatch(r"-[a-z]*c", t.lower())) or t.lower() in ("/c", "-command")
+                    ),
+                    None,
+                )
+                if flag_idx is not None and flag_idx + 1 < len(raw_tokens):
+                    inner = " ".join(raw_tokens[flag_idx + 1 :]).strip("\x22\x27")
+                    targets.extend(_extract_recursive_delete_targets(inner))
+                raw_tokens = []
+                break
+            break
+        if not raw_tokens:
+            continue
         verb = Path(raw_tokens[0].strip("\x22\x27")).name.lower()
         rest = raw_tokens[1:]
+        if verb == "find" and any(t == "-delete" for t in rest):
+            for tok in rest:
+                clean = tok.strip("\x22\x27")
+                if not clean or clean.startswith("-"):
+                    break
+                targets.append(clean)
+            continue
         is_recursive = False
         if verb == "rm":
             has_r = any(
@@ -388,6 +436,30 @@ def _extract_recursive_delete_targets(cmd: str) -> list[str]:
                 continue
             targets.append(clean)
     return targets
+
+
+def _normalize_delete_target(target_raw: str, ws_root: Path, cwd: str = "") -> str:
+    norm = target_raw.replace("\\", "/").strip().strip("\"'")
+    if not norm:
+        return ""
+    if re.match(r"^[a-zA-Z]:", norm):
+        drv = norm[:2]
+        tail = norm[2:] or "/"
+        if not tail.startswith("/"):
+            tail = "/" + tail
+        return f"{drv}{posixpath.normpath(tail)}"
+    if norm.startswith("/"):
+        return posixpath.normpath(norm)
+    if norm.startswith("~"):
+        return norm
+    base = cwd.replace("\\", "/").rstrip("/") if cwd else ws_root.as_posix().rstrip("/")
+    if base:
+        if re.match(r"^[a-zA-Z]:", base):
+            drv = base[:2]
+            tail = (base[2:] or "/") + "/" + norm
+            return f"{drv}{posixpath.normpath(tail)}"
+        return posixpath.normpath(base + "/" + norm)
+    return posixpath.normpath(norm)
 
 
 def evaluate_gate(payload: dict, god_nodes_path: Path | str = None, ack_path: Path | str = None) -> dict:
@@ -447,16 +519,21 @@ def evaluate_gate(payload: dict, god_nodes_path: Path | str = None, ack_path: Pa
                     # Verified via transcript (view_file / graphify / mrl_search) -> ALLOW
                     pass
                 else:
-                    # First unverified attempt -> DENY and record ack
+                    # First unverified attempt -> DENY and record ack under lock
                     ack_entry = {
                         "target": canonical_path,
                         "in_degree": in_degree,
                         "timestamp": datetime.now(timezone.utc).isoformat()
                     }
-                    acks[ack_key] = ack_entry
-                    if alt_ack_key != ack_key:
-                        acks[alt_ack_key] = ack_entry
-                    _save_json_dict(ack_file, acks)
+                    with heartbeat_lock(ack_file) as acquired:
+                        if not acquired:
+                            log_hook_error("sgl_gate", TimeoutError("heartbeat_lock contention"), f"god_node_ack:{ack_file}")
+                        else:
+                            acks = _load_json_dict(ack_file)
+                            acks[ack_key] = ack_entry
+                            if alt_ack_key != ack_key:
+                                acks[alt_ack_key] = ack_entry
+                            _save_json_dict(ack_file, acks)
 
                     callers_str = ", ".join(callers) if callers else "none listed"
                     return {
@@ -489,10 +566,19 @@ def evaluate_gate(payload: dict, god_nodes_path: Path | str = None, ack_path: Pa
                 "decision": "deny",
                 "reason": "SGL STATUTORY GUARDRAIL VIOLATION: Workflow script targeting SOUL-LOCK governance files is strictly forbidden.",
             }
-        if re.search(r"\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir)|\.unlink\s*\()", script):
+        if re.search(
+            r"\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|system)|subprocess\.(?:run|Popen|call|check_output|check_call)|"
+            r"from\s+shutil\s+import\s+rmtree|\.unlink\s*\(|\.rmdir\s*\()",
+            script,
+        ):
             return {
                 "decision": "force_ask",
-                "reason": "SGL WORKFLOW DELETE GUARD: Destructive file deletion detected in run_workflow script.",
+                "reason": "SGL WORKFLOW DELETE GUARD: Destructive file deletion or shell execution detected in run_workflow script.",
+            }
+        if _CREDENTIAL_ACCESS_RE.search(script) or _PIPE_TO_SHELL_RE.search(script):
+            return {
+                "decision": "force_ask",
+                "reason": "SGL WORKFLOW SECURITY GUARD: Credential access or pipe-to-shell detected in run_workflow script.",
             }
         return {"decision": "allow"}
 
@@ -510,13 +596,22 @@ def evaluate_gate(payload: dict, god_nodes_path: Path | str = None, ack_path: Pa
                 ),
             }
 
-        # Check for inline python -c / py -c bypasses (Antigravity SDK Audit lesson)
-        if re.search(r"\b(?:python3?|py)\s+.*-c\b", cmd, re.IGNORECASE):
-            if re.search(r"\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir)|\.unlink\s*\()", cmd):
+        # Check for inline python -c / py -c / node -e bypasses (Antigravity SDK Audit lesson)
+        if re.search(r"\b(?:python(?:\d+(?:\.\d+)*)?|py)\s+.*-c\b", cmd, re.IGNORECASE):
+            if re.search(
+                r"\b(?:shutil\.rmtree|from\s+shutil\s+import\s+rmtree|rmtree\s*\(|"
+                r"os\.(?:remove|unlink|rmdir)|from\s+os\s+import\s+(?:remove|unlink|rmdir)|\.unlink\s*\()",
+                cmd,
+            ):
                 return {
                     "decision": "force_ask",
                     "reason": f"SGL INLINE PYTHON GUARD: Destructive inline python -c file deletion detected: '{cmd}'"
                 }
+        if re.search(r"\bnode\s+.*-e\b[^\n]*\brmSync\s*\(", cmd, re.IGNORECASE):
+            return {
+                "decision": "force_ask",
+                "reason": f"SGL INLINE NODE GUARD: Destructive inline node -e file deletion detected: '{cmd}'"
+            }
 
         # Check for pipe-to-shell / base64-to-interpreter remote execution
         if _PIPE_TO_SHELL_RE.search(cmd) or _BASE64_TO_EXEC_RE.search(cmd):
@@ -561,27 +656,34 @@ def evaluate_gate(payload: dict, god_nodes_path: Path | str = None, ack_path: Pa
             }
 
         # Check for recursive deletion commands regardless of flag/path ordering
+        ws_root = _find_workspace_root(payload)
+        ws_root_norm = ws_root.as_posix().rstrip("/")
+        ws_root_low = ws_root_norm.lower()
+        cwd_str = str(payload.get("cwd") or "")
         for target_raw in _extract_recursive_delete_targets(cmd):
-            if re.search(r"^([a-zA-Z]:[/\\]?$|[/~]$|\.(?:\s|$)|/\*|\.\*)", target_raw):
+            if re.search(r"^(?:[a-zA-Z]:[/\\]?$|[/~]$|\.(?:[/\\]?$|\s)|\.\.(?:[/\\]|$)|/\*|\.\*)", target_raw):
                 return {
                     "decision": "force_ask",
-                    "reason": f"SGL ROOT DELETION GUARD: Recursive delete on root/current directory: '{cmd}'"
+                    "reason": f"SGL ROOT DELETION GUARD: Recursive delete on root/current/parent directory: '{cmd}'"
                 }
 
-            # Check workspace root depth (Directive 4: prohibited < 3 levels deep)
-            ws_root = _find_workspace_root(payload)
-            norm = target_raw.replace("\\", "/").strip().strip("\"'")
-            ws_root_norm = ws_root.as_posix().rstrip("/")
+            # Check workspace root depth (Directive 4: prohibited < 3 levels deep or parent of workspace)
+            norm = _normalize_delete_target(target_raw, ws_root, cwd_str)
+            norm_low = norm.lower().rstrip("/")
+            if ws_root_low and norm_low and ws_root_low.startswith(norm_low + "/"):
+                return {
+                    "decision": "force_ask",
+                    "reason": f"SGL ROOT DELETION GUARD: Recursive delete on parent of workspace root '{ws_root}': '{cmd}'"
+                }
             ws_match = None
-            if norm.lower().startswith(ws_root_norm.lower()):
-                tail = norm[len(ws_root_norm):].lstrip("/")
-                ws_match = tail
+            if ws_root_norm and (norm_low == ws_root_low or norm_low.startswith(ws_root_low + "/")):
+                ws_match = norm[len(ws_root_norm):].lstrip("/")
             elif ws_root.name:
-                m_name = re.search(rf"(?:[a-zA-Z]:)?(?:/)?{re.escape(ws_root.name)}(?:/(.*))?", norm, re.IGNORECASE)
+                m_name = re.search(rf"(?:^|/){re.escape(ws_root.name)}(?:/(.*)|$)", norm, re.IGNORECASE)
                 if m_name:
                     ws_match = m_name.group(1) or ""
             if ws_match is not None:
-                segments = [s for s in ws_match.split("/") if s and not s.startswith("-")] if ws_match else []
+                segments = [s for s in ws_match.split("/") if s and s != "." and not s.startswith("-")] if ws_match else []
                 if len(segments) < 3:
                     return {
                         "decision": "force_ask",
@@ -606,8 +708,9 @@ def main():
 
         record_heartbeat("sgl_gate", "PreToolUse")
 
-        raw_input = sys.stdin.read().lstrip("\ufeff").strip()
+        raw_input = sys.stdin.read().lstrip("\ufeff").strip().lstrip("\ufeff").strip()
         if not raw_input:
+            log_hook_error("sgl_gate", ValueError("empty stdin"), "main")
             print(json.dumps({"decision": "allow"}))
             return
 

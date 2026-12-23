@@ -60,11 +60,18 @@ except Exception:  # broken (not just missing) _hook_io must not crash PreInvoca
         return {}
 
 
+_PEM_HEADER_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----")
+_PEM_FOOTER_RE = re.compile(r"-----END (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----")
+_PEM_ESCAPED_BLOCK_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"
+    r".*?-----END (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"
+)
+
 # (label, compiled_regex, min_distinct_chars)
 SECRET_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
     (
         "PEM Private Key",
-        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"),
+        _PEM_HEADER_RE,
         0,
     ),
     (
@@ -130,15 +137,15 @@ SECRET_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
     (
         "Secret Assignment (password / api_key / secret / token)",
         re.compile(
-            r"(?i)\b(?:password|passwd|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token)"
-            r"\s*[:=]\s*['\"]([A-Za-z0-9+/=._!@#%^&*~-]{16,128})['\"]"
+            r"(?i)(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9]+_)*(?:password|passwd|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token)"
+            r"\s*[:=]\s*['\"]([A-Za-z0-9+/=._!@#%^&*~$-]{16,128})['\"]"
         ),
         8,
     ),
     (
         "Unquoted Env Secret Assignment",
         re.compile(
-            r"(?i)^(?:\s*export\s+)?(?:password|passwd|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token)"
+            r"(?i)^(?:\s*export\s+)?(?:[A-Za-z0-9]+_)*(?:password|passwd|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token)"
             r"\s*=\s*([^\s'\"#]{16,128})(?:\s|$)"
         ),
         8,
@@ -190,10 +197,10 @@ def _redact(token: str) -> str:
         return PROBE_TOKEN
     if "=" in token and token.split("=", 1)[0].lower() in ("accountkey", "sharedaccesskey"):
         k, v = token.split("=", 1)
-        return f"{k}={v[:4]}…{v[-4:]}" if len(v) > 10 else f"{k}=…"
-    if len(token) <= 12:
-        return token[:3] + "…"
-    return f"{token[:6]}…{token[-4:]}"
+        return f"{k}={v[:2]}…{v[-2:]} (len={len(v)})" if len(v) >= 12 else f"{k}=*** (len={len(v)})"
+    if len(token) >= 12:
+        return f"{token[:2]}…{token[-2:]} (len={len(token)})"
+    return f"*** (len={len(token)})"
 
 
 def _is_placeholder(token: str, min_distinct: int) -> bool:
@@ -212,7 +219,9 @@ def _is_benign_assignment_rhs(rhs: str) -> bool:
     if _is_placeholder(rhs, 8):
         return True
     low = rhs.lower()
-    if low.startswith(("http://", "https://", "file://", "ws://", "wss://", "$", "<", "/", "./", "../", "~/")):
+    if low.startswith(("http://", "https://", "file://", "ws://", "wss://", "<", "/", "./", "../", "~/")):
+        return True
+    if re.fullmatch(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Z_][A-Z0-9_]*)", rhs):
         return True
     if re.match(r"^[a-zA-Z]:[/\\]", rhs):
         return True
@@ -274,20 +283,52 @@ def find_secret(text: str) -> tuple[str, str] | None:
     return None
 
 
-def redact_secrets_in_text(text: str) -> tuple[str, list[str]]:
+def redact_secrets_in_text(text: str, *, respect_allowlist: bool = True) -> tuple[str, list[str]]:
     """
-    Redacts high-confidence credentials in `text` line by line (respecting allowlist markers).
+    Redacts high-confidence credentials in `text`, including full multi-line and
+    JSON-escaped PEM private key blocks. Set `respect_allowlist=False` for tool
+    outputs so repo-controlled allowlist markers cannot suppress redaction.
     Returns `(redacted_text, matched_labels)`.
     """
     if not text:
         return text, []
     matched_labels: list[str] = []
     out_lines: list[str] = []
+    in_pem_block = False
     for line in text.splitlines(keepends=True):
-        low = line.lower()
-        if any(marker in low for marker in ALLOWLIST_MARKERS):
-            out_lines.append(line)
+        eol = ""
+        if line.endswith("\r\n"):
+            eol = "\r\n"
+        elif line.endswith(("\n", "\r")):
+            eol = line[-1]
+
+        if in_pem_block:
+            if _PEM_FOOTER_RE.search(line):
+                in_pem_block = False
+                if eol:
+                    out_lines.append(eol)
             continue
+
+        if _PEM_HEADER_RE.search(line):
+            if _PEM_FOOTER_RE.search(line):
+                line = _PEM_ESCAPED_BLOCK_RE.sub("[REDACTED:PEM Private Key]", line)
+                if "PEM Private Key" not in matched_labels:
+                    matched_labels.append("PEM Private Key")
+                # Continue scanning remainder of line for other secrets below
+            else:
+                hm = _PEM_HEADER_RE.search(line)
+                prefix = line[: hm.start()] if hm else ""
+                out_lines.append(prefix + "[REDACTED:PEM Private Key]" + eol)
+                if "PEM Private Key" not in matched_labels:
+                    matched_labels.append("PEM Private Key")
+                in_pem_block = True
+                continue
+
+        if respect_allowlist:
+            low = line.lower()
+            if any(marker in low for marker in ALLOWLIST_MARKERS):
+                out_lines.append(line)
+                continue
         spans: list[tuple[int, int, str]] = []
         for label, rx, min_distinct in SECRET_RULES:
             for m in rx.finditer(line):
@@ -315,26 +356,24 @@ def redact_secrets_in_text(text: str) -> tuple[str, list[str]]:
 
 
 def clean_prompt_text(raw: str) -> str:
-    """Extracts user or subagent prompt body while stripping harness metadata blocks."""
+    """Extracts user or subagent prompt body while stripping harness metadata blocks outside <USER_REQUEST>."""
     if not raw:
         return ""
-    cleaned = re.sub(
-        r"<(CONTEXT_SUMMARY|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</\1>",
-        "",
-        raw,
-        flags=re.S,
-    )
-    m_user = re.search(r"<USER_REQUEST>(.*)</USER_REQUEST>", cleaned, flags=re.S)
+    _META_RE = re.compile(r"<(CONTEXT_SUMMARY|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</\1>", flags=re.S)
+    m_user = re.search(r"<USER_REQUEST>(.*)</USER_REQUEST>", raw, flags=re.S)
     if m_user:
-        if not cleaned[:m_user.start()].strip() and not cleaned[m_user.end():].strip():
-            return m_user.group(1).strip()
-        return re.sub(r"</?USER_REQUEST>", " ", cleaned).strip()
-    m_sys = re.search(r"<SYSTEM_MESSAGE>(.*?)</SYSTEM_MESSAGE>", cleaned, flags=re.S)
+        before = _META_RE.sub("", raw[: m_user.start()])
+        after = _META_RE.sub("", raw[m_user.end() :])
+        inner = m_user.group(1)
+        if not before.strip() and not after.strip():
+            return inner.strip()
+        return (before + " " + inner + " " + after).strip()
+    m_sys = re.search(r"<SYSTEM_MESSAGE>(.*)</SYSTEM_MESSAGE>", raw, flags=re.S)
     if m_sys:
         inner = m_sys.group(1).strip()
         m_msg = re.search(r"\bcontent=(.*)", inner, flags=re.S)
         return m_msg.group(1).strip() if m_msg else inner
-    return cleaned.strip()
+    return raw.strip()
 
 
 def _prompt_from_transcript(transcript_path: str, invocation_num: int, max_bytes: int = TAIL_BYTES) -> tuple[str | None, str]:
@@ -560,9 +599,8 @@ def evaluate_secret_gate(payload: dict) -> dict:
             label, redacted = hit
             return _build_block_response(label, redacted)
 
-    invocation_num = int(payload.get("invocationNum", 0) or 0)
     tpath = str(payload.get("transcriptPath") or "")
-    if tpath and invocation_num == 0:
+    if tpath:
         q_hit = scan_transcript_quarantine(tpath)
         if q_hit is not None:
             label, redacted = q_hit

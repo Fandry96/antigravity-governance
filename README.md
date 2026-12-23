@@ -1,6 +1,6 @@
 # Antigravity Governance (`antigravity-governance`)
 
-**9 deterministic lifecycle hooks, secret gating & redaction, self-accumulating pitfall memory, and a cross-platform offline contract test suite packaged as an Antigravity Plugin 1.1.0.**
+**9 deterministic lifecycle hooks, secret gating & redaction, self-accumulating pitfall memory, and a cross-platform offline contract test suite (`v1.0.3`, native Antigravity `hooks.json` named-map schema).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Antigravity Plugin 1.1.0](https://img.shields.io/badge/Antigravity-Plugin%201.1.0-blue.svg)]()
@@ -32,9 +32,12 @@
 | `PostInvocation` | `task-completion-gate` | [`scripts/post_invocation_gate.py`](scripts/post_invocation_gate.py) | Enforces pending checklist completion (loop-capped & `continuationActive`-aware) |
 | `Stop` | `session-logger` | [`scripts/session_log.py`](scripts/session_log.py) | Enforces edit-to-test verification, checks tool-name drift, writes daily log |
 
-Also included in `scripts/`:
-- [`verify_claims.py`](scripts/verify_claims.py) — Zero-dependency source-grounded documentation & rule drift CI verifier (`examples/sample.claims.json`).
+Also included in `scripts/` (`12` total Python modules):
+- [`_hook_io.py`](scripts/_hook_io.py) — Shared per-path `RLock` + cross-process locking, fsync'd atomic writes, bounded JSONL appender, strict exit-code parser, and parallel-order canary.
+- [`verify_claims.py`](scripts/verify_claims.py) — Zero-dependency source-grounded documentation & rule drift CI verifier (`claims`, `forbid`, `derive`, `coverage`; see `examples/sample.claims.json`).
 - [`mcp_usage_report.py`](scripts/mcp_usage_report.py) — Telemetry analyzer across transcripts for MCP & skill ROI.
+
+> **Schema note**: `hooks.json` uses the native Antigravity named-map hook schema (validated by `agy plugin validate --strict` and CI). CI runs `detect-secrets-hook` (chunked), manifest/hooks validation, and positive+negative `verify_claims.py` checks on Ubuntu & Windows.
 
 ---
 
@@ -49,7 +52,7 @@ agy plugin validate ./antigravity-governance
 
 ### Run Offline Test Suites
 ```bash
-pip install numpy
+pip install numpy==2.5.5 detect-secrets==1.5.0
 python tests/test_hooks.py
 python tests/test_hooks.py --canary
 python scripts/verify_claims.py examples/sample.claims.json

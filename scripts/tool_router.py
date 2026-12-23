@@ -20,6 +20,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -47,17 +48,25 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 try:
-    from _hook_io import REPO_ROOT, get_plugin_log_dir, log_hook_error, record_heartbeat
+    from _hook_io import REPO_ROOT, append_jsonl_bounded, get_plugin_log_dir, log_hook_error, record_heartbeat
 except Exception:  # broken (not just missing) _hook_io must not crash the hook
-    REPO_ROOT = Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())
+    REPO_ROOT = (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
         return (repo_root or REPO_ROOT) / ".agents" / "logs"
+    def append_jsonl_bounded(path: Path | str, record: dict, max_lines: int = 1000, *, log_errors: bool = True) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(record, ensure_ascii=True) + "\n")
     def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
         pass
     def record_heartbeat(hook_name: str, event: str, **kwargs) -> dict:
         return {}
 
-ROUTER_FILE = REPO_ROOT / "k3-mcp-toolbox-public" / "k3-mcp-toolbox" / "src" / "tool_router.pkl"
+_DEFAULT_ROUTER_FILE = REPO_ROOT / "k3-mcp-toolbox-public" / "k3-mcp-toolbox" / "src" / "tool_router.pkl"
+ROUTER_FILE = _DEFAULT_ROUTER_FILE
+ROUTER_LOG_PROMPT_CAP = 500
+MAX_ROUTER_LOG_LINES = 2000
 LOG_FILE = REPO_ROOT / ".agents" / "logs" / "tool_router.jsonl"
 EMPTY = {"injectSteps": []}
 HEADER = "[K3 TOOL ROUTER] These K3 tools match this request. Call directly if useful (no schema lookup needed):"
@@ -89,7 +98,7 @@ TOOL_PATTERNS = {
     "k3-agent-ops.ops_free_port": re.compile(r"\b(free port|kill port|release port)\b", re.I),
     "k3-agent-ops.ops_kill_zombies": re.compile(r"\b(kill zombies?|zombie process|kill stuck)\b", re.I),
     "k3-agent-ops.ops_system_health": re.compile(r"\b(system health|system status|cpu spike|ram leak)\b", re.I),
-    "k3-doc-intel.doc_extract_text": re.compile(r"(\.pdf\b|\.docx\b|\b(extract text|parse pdf|read pdf|parse docx|extract docx|lab result|medical report|blood count|complete blood|cbc with differential)\b)", re.I),
+    "k3-doc-intel.doc_extract_text": re.compile(r"(\.pdf\b|\.docx\b|\b(extract text|parse pdf|read pdf|parse docx|extract docx|invoice|receipt|contract|scanned document)\b)", re.I),
     "k3-doc-intel.doc_search": re.compile(r"\b(doc search|search documents|search chunks)\b", re.I),
     "k3-local-llm.local_models_list": re.compile(r"\b(local models?|installed models?|gguf models?|downloaded models?|gemma 4|rtx 5080 models?)\b", re.I),
     "k3-local-llm.local_server_start": re.compile(r"\b(start local server|boot llama|run gemma|start llama-server|local_server_start|launch local llm)\b", re.I),
@@ -135,7 +144,7 @@ SKILL_PATTERNS = {
     "codebase-design": re.compile(r"\b(deep module|ousterhout|feathers seam|shallow wrapper|interface design)\b", re.I),
     "dispatching-parallel-agents": re.compile(r"\b(parallel agents?|fan out|concurrent subagents?|unrelated failures)\b", re.I),
 }
-_BM25_CACHE: dict[int, tuple[list[list[str]], dict[str, int], float]] = {}
+_BM25_CACHE: dict[tuple[int, str, int], tuple[list[list[str]], dict[str, int], float]] = {}
 
 
 def _strip_urls(text: str) -> str:
@@ -178,7 +187,11 @@ def _tokenize(text: str) -> tuple[list[str], list[str]]:
 
 
 def _get_bm25_index(keys: list[str], meta: dict) -> tuple[list[list[str]], dict[str, int], float]:
-    cache_key = id(meta)
+    try:
+        mtime_ns = ROUTER_FILE.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    cache_key = (len(meta), str(ROUTER_FILE), mtime_ns)
     if cache_key in _BM25_CACHE:
         return _BM25_CACHE[cache_key]
     doc_all: list[list[str]] = []
@@ -267,8 +280,11 @@ def get_api_key(workspaces: list[str]) -> str | None:
 
 
 def _is_loopback_embed_url(url: str = EMBED_URL) -> bool:
-    low = url.lower()
-    return "://127.0.0.1" in low or "://localhost" in low
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 def embed(text: str, api_key: str = "", timeout: float = EMBED_TIMEOUT):
@@ -394,7 +410,7 @@ def score_cards(prompt: str, q_vec, keys: list[str], meta: dict, matrix, cue_boo
             if not is_subagent and name.startswith("graphify.") and "graphify" in p_no_url:
                 has_pat = True
 
-            min_thr = 0.45 if (has_pat and re.search(r"(\.pdf\b|\.docx\b|blood count|cbc with differential)", p_no_url)) else 0.52
+            min_thr = 0.45 if (has_pat and re.search(r"(\.pdf\b|\.docx\b|invoice|scanned document)", p_no_url)) else 0.52
             if has_pat and sc >= min_thr:
                 scores[i] += 0.18
         elif kind == "skill":
@@ -503,10 +519,7 @@ def _get_log_path() -> Path:
 
 def _log(record: dict) -> None:
     try:
-        log_path = _get_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        append_jsonl_bounded(_get_log_path(), record, max_lines=MAX_ROUTER_LOG_LINES)
     except Exception as exc:
         log_hook_error("tool_router", exc, "write_router_log")
 
@@ -543,14 +556,15 @@ def run(payload: dict) -> dict:
     if prompt is None:
         return done(f"no_prompt:{pstatus}")
     try:
-        from secret_gate import find_secret as _find_secret
+        from secret_gate import find_secret as _find_secret, redact_secrets_in_text as _redact_secrets
     except Exception as exc:
         log_hook_error("tool_router", exc, "secret_gate_import")
         return done("secret_gate_unavailable")
     if _find_secret(prompt) is not None:
         record["prompt"] = "[REDACTED:SECRET_BLOCKED]"
         return done("secret_blocked")
-    record.update(prompt=prompt[:PROMPT_CAP], prompt_len=len(prompt), prompt_sha1=hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:12])
+    safe_prompt, _ = _redact_secrets(prompt[:ROUTER_LOG_PROMPT_CAP], respect_allowlist=False)
+    record.update(prompt=safe_prompt, prompt_len=len(prompt), prompt_sha1=hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:12])
     if len(prompt) < MIN_PROMPT:
         return done("short_prompt")
     if not ROUTER_FILE.is_file():
@@ -562,8 +576,16 @@ def run(payload: dict) -> dict:
         if not api_key:
             return done("no_api_key")
     try:
-        with open(ROUTER_FILE, "rb") as f:
-            router = pickle.load(f)
+        if ROUTER_FILE == _DEFAULT_ROUTER_FILE and not ROUTER_FILE.resolve().is_relative_to(REPO_ROOT.resolve()):
+            raise ValueError(f"ROUTER_FILE escapes REPO_ROOT: {ROUTER_FILE}")
+        raw_pkl = ROUTER_FILE.read_bytes()
+        sha_sidecar = ROUTER_FILE.with_name(f"{ROUTER_FILE.name}.sha256")
+        if sha_sidecar.is_file():
+            expected_sha = sha_sidecar.read_text(encoding="utf-8").strip().split()[0].lower()
+            actual_sha = hashlib.sha256(raw_pkl).hexdigest().lower()
+            if expected_sha and actual_sha != expected_sha:
+                raise ValueError(f"tool_router.pkl SHA-256 mismatch: {actual_sha[:12]} != {expected_sha[:12]}")
+        router = pickle.loads(raw_pkl)
     except Exception as exc:
         log_hook_error("tool_router", exc, "load_router")
         return done(f"error:{type(exc).__name__}")

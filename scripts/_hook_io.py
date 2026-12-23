@@ -30,7 +30,21 @@ if sys.platform == "win32":
 else:
     import fcntl
 
-_THREAD_HEARTBEAT_LOCK = threading.Lock()
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.RLock:
+    try:
+        key = str(path.resolve())
+    except OSError:
+        key = os.path.abspath(str(path))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
 
 # Locate workspace root cleanly (AGY_WORKSPACE_ROOT env -> ancestor with .agents -> cwd)
 _CURR = Path(__file__).resolve()
@@ -126,25 +140,24 @@ def get_heartbeat_path(repo_root: Path | str | None = None) -> Path:
     if override:
         return Path(override)
     base = Path(repo_root) if repo_root is not None else REPO_ROOT
-    if repo_root is None and not (base / ".agents").exists() and os.environ.get("PLUGIN_DATA", "").strip():
+    if not (base / ".agents").exists() and os.environ.get("PLUGIN_DATA", "").strip():
         return Path(os.environ["PLUGIN_DATA"].strip()) / "hook_heartbeat.json"
     return base / ".agents" / "state" / "hook_heartbeat.json"
 
 
 def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
     """
-    Appends a structured error record to hook_errors.jsonl fail-open.
+    Appends a structured error record to hook_errors.jsonl fail-open (bounded).
     Never raises an exception under any circumstance.
     """
     try:
         p = get_error_log_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
         tb = traceback.extract_tb(sys.exc_info()[2])
         line_no = 0
         if tb:
             for frame in reversed(tb):
                 fn = frame.filename.replace("\\", "/").lower()
-                if "antigravity-governance" in fn or "k3-governance" in fn or "/.agents/" in fn:
+                if "antigravity-governance" in fn or "/plugins/" in fn or "/.agents/" in fn:
                     line_no = frame.lineno
                     break
             if not line_no:
@@ -156,8 +169,7 @@ def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
             "line": line_no,
             "context": str(context)[:500] if context else "",
         }
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl_bounded(p, rec, max_lines=1000, log_errors=False)
     except Exception:
         pass
 
@@ -179,26 +191,27 @@ def _validate_file_path(raw: Path | str, *, require_json_or_dir: bool = False) -
 @contextlib.contextmanager
 def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: float = 0.004) -> Iterator[bool]:
     """
-    In-process (threading.Lock) + cross-process (msvcrt.locking / fcntl.flock) advisory
+    In-process (per-path RLock) + cross-process (msvcrt.locking / fcntl.flock) advisory
     lock using a companion .lock file so concurrent hook threads and processes serialize
-    read-modify-write access to hook_heartbeat.json without PermissionError races.
+    read-modify-write access without PermissionError races.
     """
     hb_path = _validate_file_path(hb_path)
     lock_path = hb_path.with_name(f"{hb_path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with _THREAD_HEARTBEAT_LOCK:
+    path_lock = _get_path_lock(lock_path)
+    with path_lock:
         fh = None
         acquired = False
         try:
-            if not lock_path.exists():
-                try:
-                    lock_path.write_bytes(b"0")
-                except OSError:
-                    pass
+            try:
+                with open(lock_path, "xb") as init_fh:
+                    init_fh.write(b"0")
+                    init_fh.flush()
+            except FileExistsError:
+                pass
+            except OSError:
+                pass
             fh = open(lock_path, "r+b")
-            if fh.seek(0, os.SEEK_END) == 0:
-                fh.write(b"0")
-                fh.flush()
             for _ in range(max_retries):
                 try:
                     fh.seek(0)
@@ -210,6 +223,9 @@ def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: floa
                     break
                 except OSError:
                     time.sleep(retry_delay)
+            if acquired and fh.seek(0, os.SEEK_END) == 0:
+                fh.write(b"0")
+                fh.flush()
         except Exception:
             acquired = False
 
@@ -233,43 +249,76 @@ def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: floa
 
 
 def _atomic_write_text(path: Path | str, payload: str) -> None:
-    """PID+TID-safe atomic text write with Windows PermissionError retry."""
+    """PID+TID-safe fsync'd atomic text write with Windows PermissionError retry (never truncates in-place)."""
     path = _validate_file_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(payload, encoding="utf-8")
-    replaced = False
-    for _ in range(5):
-        try:
-            tmp.replace(path)
-            replaced = True
-            break
-        except PermissionError:
-            time.sleep(0.005)
-    if not replaced:
-        try:
-            path.write_text(payload, encoding="utf-8")
-        finally:
+    last_exc: Exception | None = None
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for _ in range(15):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.005)
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        if tmp.exists():
             tmp.unlink(missing_ok=True)
 
 
+def append_jsonl_bounded(
+    path: Path | str,
+    record: dict,
+    max_lines: int = 1000,
+    *,
+    log_errors: bool = True,
+) -> None:
+    """Locked, \\n-safe, bounded JSONL appender (ensure_ascii=True prevents \\u2028/\\u2029 record splits)."""
+    try:
+        p = _validate_file_path(path)
+        limit = max(1, int(max_lines))
+        new_line = json.dumps(record, ensure_ascii=True)
+        with heartbeat_lock(p) as acquired:
+            if not acquired:
+                if log_errors:
+                    log_hook_error("_hook_io", TimeoutError("heartbeat_lock contention"), f"append_jsonl_bounded:{path}")
+                return
+            p.parent.mkdir(parents=True, exist_ok=True)
+            existing = (
+                [ln.rstrip("\r") for ln in p.read_text(encoding="utf-8", errors="replace").split("\n") if ln.rstrip("\r")]
+                if p.is_file()
+                else []
+            )
+            if len(existing) + 1 <= limit:
+                with open(p, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(new_line + "\n")
+                    fh.flush()
+            else:
+                trimmed = (existing + [new_line])[-limit:]
+                _atomic_write_text(p, "\n".join(trimmed) + "\n")
+    except Exception as exc:
+        if log_errors:
+            log_hook_error("_hook_io", exc, f"append_jsonl_bounded:{path}")
+
+
 def atomic_write_json(path: Path | str, data: dict) -> None:
-    """PID+TID-safe atomic JSON write with Windows PermissionError retry."""
+    """PID+TID-safe fsync'd atomic JSON write with Windows PermissionError retry."""
     path = Path(path)
     payload = json.dumps(data, indent=2, ensure_ascii=False)
     _atomic_write_text(path, payload)
-    try:
-        if path.resolve() == DEFAULT_HEARTBEAT_PATH.resolve():
-            logs_hb = REPO_ROOT / ".agents" / "logs" / "hook_heartbeat.json"
-            _atomic_write_text(logs_hb, payload)
-    except Exception:
-        pass
 
 
 def _read_heartbeat_file(hb_path: Path | str, strict: bool = False) -> dict | None:
     """
     Reads hook_heartbeat.json with transient retry.
-    When strict=True and the file exists on disk but cannot be read/parsed,
+    When strict=True and the file exists on disk but is empty, non-dict, or unparseable,
     returns None so callers never clobber an existing heartbeat file with {}.
     """
     hb_path = Path(hb_path)
@@ -280,9 +329,15 @@ def _read_heartbeat_file(hb_path: Path | str, strict: bool = False) -> dict | No
         try:
             raw = hb_path.read_text(encoding="utf-8").strip()
             if not raw:
-                return {}
+                last_exc = ValueError("empty heartbeat file")
+                time.sleep(0.005)
+                continue
             loaded = json.loads(raw)
-            return loaded if isinstance(loaded, dict) else {}
+            if not isinstance(loaded, dict):
+                last_exc = ValueError(f"expected dict heartbeat, got {type(loaded).__name__}")
+                time.sleep(0.005)
+                continue
+            return loaded
         except Exception as exc:
             last_exc = exc
             time.sleep(0.005)
@@ -310,8 +365,9 @@ def merge_heartbeat_fields(
     try:
         hb_path = _validate_file_path(hb_path, require_json_or_dir=True)
         with heartbeat_lock(hb_path, max_retries=max_retries) as acquired:
-            if not acquired and hb_path.is_file():
-                return load_heartbeat()
+            if not acquired:
+                log_hook_error("_hook_io", TimeoutError("heartbeat_lock contention"), f"merge_heartbeat_fields:{hb_path}")
+                return _read_heartbeat_file(hb_path, strict=False) or {}
             hb = _read_heartbeat_file(hb_path, strict=True)
             if hb is None:
                 return {}
@@ -341,7 +397,8 @@ def record_heartbeat(
     try:
         hb_path = get_heartbeat_path(repo_root)
         with heartbeat_lock(hb_path) as acquired:
-            if not acquired and hb_path.is_file():
+            if not acquired:
+                log_hook_error(hook_name, TimeoutError("heartbeat_lock contention"), f"record_heartbeat:{hb_path}")
                 return _read_heartbeat_file(hb_path, strict=False) or {}
             hb = _read_heartbeat_file(hb_path, strict=True)
             if hb is None:
@@ -431,8 +488,8 @@ def check_hook_staleness(hb_data: dict, stale_turns: int = 5) -> list[str]:
 # omits "NNN: " line-number prefixes from read_file output by default, callers must
 # prefer structured `exit_code` via `step_exit_code` (or verify positionally that
 # the step belongs to `run_command`) rather than relying on prefix-free exclusion.
-_EXIT_LINE_RE = re.compile(r"(?im)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*$")
-_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+_EXIT_LINE_RE = re.compile(r"(?aim)^[ \t]*(?:the[ \t]+)?command exited with code (-?\d+)\.?[ \t]*\r?$")
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$", re.ASCII)
 
 
 def extract_command_exit_code(content: str) -> int | None:
@@ -440,7 +497,12 @@ def extract_command_exit_code(content: str) -> int | None:
     if not content:
         return None
     m = _EXIT_LINE_RE.search(str(content))
-    return int(m.group(1)) if m else None
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
 
 
 def _parse_strict_int(raw: object) -> int | None:
@@ -451,7 +513,10 @@ def _parse_strict_int(raw: object) -> int | None:
     if isinstance(raw, str):
         s = raw.strip()
         if _STRICT_INT_RE.fullmatch(s):
-            return int(s)
+            try:
+                return int(s)
+            except ValueError:
+                return None
     return None
 
 
@@ -459,20 +524,21 @@ def step_exit_code(step: dict, *, structured_transcript: bool = False) -> int | 
     """
     Returns the command exit code from a transcript result step, or None.
     Prefers the structured `exit_code` field emitted on `run_command` GENERIC steps
-    (never present on `read_file` steps). When `structured_transcript` is True, a
-    step without `exit_code` is never treated as a command result; otherwise falls
-    back to line-anchored `extract_command_exit_code` for legacy transcripts.
+    (never present on `read_file` steps). When `structured_transcript` is True, or
+    when an explicit `exit_code` key is present with an invalid value, never falls
+    back to regex; otherwise falls back to line-anchored `extract_command_exit_code`.
     """
     if not isinstance(step, dict):
         return None
-    raw = step.get("exit_code")
     tr = step.get("toolResult")
+    has_explicit_key = "exit_code" in step or (isinstance(tr, dict) and "exit_code" in tr)
+    raw = step.get("exit_code")
     if raw is None and isinstance(tr, dict):
         raw = tr.get("exit_code")
     parsed = _parse_strict_int(raw)
     if parsed is not None:
         return parsed
-    if structured_transcript:
+    if structured_transcript or has_explicit_key:
         return None
     tr_content = tr.get("content") if isinstance(tr, dict) else ""
     content = str(step.get("content") or tr_content or "")
@@ -495,21 +561,24 @@ def verify_parallel_result_order(steps: list) -> tuple[int, list[str]]:
     if not isinstance(steps, list):
         return checked, violations
     for i, step in enumerate(steps):
-        if not isinstance(step, dict) or step.get("type") != "PLANNER_RESPONSE":
+        if not isinstance(step, dict) or step.get("type") not in ("PLANNER_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"):
             continue
         names = [n for n, _ in _iter_step_tool_calls(step)]
         if len(names) < 2 or "run_command" not in names or len(set(names)) < 2:
             continue
         res = steps[i + 1 : i + 1 + len(names)]
-        if len(res) != len(names) or not all(isinstance(g, dict) and g.get("type") == "GENERIC" for g in res):
+        if len(res) != len(names) or not all(
+            isinstance(g, dict) and g.get("type") in ("GENERIC", "CORTEX_STEP_TYPE_GENERIC") for g in res
+        ):
             continue
         call_pos = [k for k, n in enumerate(names) if n == "run_command"]
         res_pos = [k for k, g in enumerate(res) if step_exit_code(g, structured_transcript=True) is not None]
         if len(res_pos) == len(call_pos):
             checked += 1
             if call_pos != res_pos:
+                sidx = step.get("step_index", step.get("stepIdx", i))
                 violations.append(
-                    f"step {step.get('step_index', i)}: run_command call_pos={call_pos} != exit_code res_pos={res_pos} (tools={names})"
+                    f"step {sidx}: run_command call_pos={call_pos} != exit_code res_pos={res_pos} (tools={names})"
                 )
     return checked, violations
 
@@ -673,6 +742,7 @@ __all__ = [
     "get_error_log_path",
     "get_heartbeat_path",
     "heartbeat_lock",
+    "append_jsonl_bounded",
     "log_hook_error",
     "atomic_write_json",
     "load_heartbeat",

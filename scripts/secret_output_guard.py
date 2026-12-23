@@ -28,8 +28,23 @@ except Exception:  # broken (not just missing) _hook_io must not crash the hook
 
 try:
     from secret_gate import redact_secrets_in_text
-except Exception:
+except Exception as _sg_exc:
+    log_hook_error("secret_output_guard", _sg_exc, "import_secret_gate")
     redact_secrets_in_text = None
+
+
+def _redact_obj(obj, labels: list[str]):
+    if isinstance(obj, str):
+        red, matched = redact_secrets_in_text(obj, respect_allowlist=False)
+        for lbl in matched:
+            if lbl not in labels:
+                labels.append(lbl)
+        return red
+    if isinstance(obj, list):
+        return [_redact_obj(item, labels) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v, labels) for k, v in obj.items()}
+    return obj
 
 
 def evaluate_secret_output(payload: dict) -> dict:
@@ -42,8 +57,12 @@ def evaluate_secret_output(payload: dict) -> dict:
     if result is None or result == "":
         return {}
 
-    text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-    redacted_text, matched_labels = redact_secrets_in_text(text)
+    matched_labels: list[str] = []
+    if isinstance(result, str):
+        redacted_text, matched_labels = redact_secrets_in_text(result, respect_allowlist=False)
+    else:
+        redacted_obj = _redact_obj(result, matched_labels)
+        redacted_text = json.dumps(redacted_obj, ensure_ascii=False)
     if matched_labels:
         return {"overwriteResult": redacted_text}
     return {}
@@ -58,7 +77,7 @@ def main() -> None:
 
         record_heartbeat("secret_output_guard", "PostToolUse")
 
-        raw = sys.stdin.read().lstrip("\ufeff").strip()
+        raw = sys.stdin.read().lstrip("\ufeff").strip().lstrip("\ufeff").strip()
         if not raw:
             print(json.dumps({}))
             return

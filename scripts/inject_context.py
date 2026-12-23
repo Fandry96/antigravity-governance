@@ -8,6 +8,7 @@ message on the first invocation of each user turn (invocationNum == 0),
 bounded to a 3,000-character global budget.
 """
 
+import contextlib
 import hashlib
 import sys
 import json
@@ -28,6 +29,7 @@ try:
         get_error_log_path,
         get_heartbeat_path,
         get_plugin_log_dir,
+        heartbeat_lock,
         load_heartbeat,
         log_hook_error,
         merge_heartbeat_fields,
@@ -36,6 +38,10 @@ try:
 except Exception as _hook_io_exc:  # broken (not just missing) _hook_io must not crash the hook
     _HOOK_IO_IMPORT_ERROR = f"{type(_hook_io_exc).__name__}: {_hook_io_exc}"
 
+    @contextlib.contextmanager
+    def heartbeat_lock(hb_path: Path | str, max_retries: int = 60, retry_delay: float = 0.004):
+        yield True
+
     def log_hook_error(hook_name: str, exc: Exception, context: str = "") -> None:
         pass
 
@@ -43,16 +49,16 @@ except Exception as _hook_io_exc:  # broken (not just missing) _hook_io must not
         override = os.environ.get("K3_HOOK_ERROR_LOG")
         if override:
             return Path(override)
-        return Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd()) / ".agents" / "logs" / "hook_errors.jsonl"
+        return (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd()) / ".agents" / "logs" / "hook_errors.jsonl"
 
     def get_plugin_log_dir(repo_root: Path | None = None) -> Path:
-        return (repo_root or Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())) / ".agents" / "logs"
+        return (repo_root or (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())) / ".agents" / "logs"
 
     def get_heartbeat_path(repo_root: Path | None = None) -> Path:
         override = os.environ.get("K3_HEARTBEAT_PATH")
         if override:
             return Path(override)
-        return (repo_root or Path(os.environ.get("AGY_WORKSPACE_ROOT") or Path.cwd())) / ".agents" / "state" / "hook_heartbeat.json"
+        return (repo_root or (Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).resolve() if os.environ.get("AGY_WORKSPACE_ROOT", "").strip() and Path(os.environ["AGY_WORKSPACE_ROOT"].strip()).exists() else Path.cwd())) / ".agents" / "state" / "hook_heartbeat.json"
 
     def atomic_write_json(path: Path | str, data: dict) -> None:
         path = Path(path)
@@ -298,14 +304,18 @@ def _consume_prose_lint_findings(repo_root: Path, workspace_paths: list[str]) ->
             continue
         seen_paths.add(key)
         try:
-            data = json.loads(cand.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("consumed") is False:
-                msg = str(data.get("message") or "").strip()
-                data["consumed"] = True
-                data["consumed_ts"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                atomic_write_json(cand, data)
-                if msg:
-                    messages.append(msg)
+            with heartbeat_lock(cand) as acquired:
+                if not acquired:
+                    log_hook_error("inject_context", TimeoutError("heartbeat_lock contention"), f"consume_prose_lint:{cand}")
+                    continue
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("consumed") is False:
+                    msg = str(data.get("message") or "").strip()
+                    data["consumed"] = True
+                    data["consumed_ts"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    atomic_write_json(cand, data)
+                    if msg:
+                        messages.append(msg)
         except Exception as exc:
             log_hook_error("inject_context", exc, f"consume_prose_lint:{cand}")
 
@@ -389,32 +399,32 @@ def _check_recent_hook_errors(repo_root: Path, max_age_hours: int = 24, hb_data:
     seen = set()
 
     try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                    ts_str = rec.get("ts", "")
-                    if ts_str:
-                        ts = datetime.fromisoformat(ts_str)
-                        if ts.tzinfo is None:
-                            ts = ts.replace(tzinfo=timezone.utc)
-                        if ts >= cutoff:
-                            hook = rec.get("hook", "unknown")
-                            err = rec.get("error", "Error")
-                            is_transient = any(m in err for m in _TRANSIENT_ERR_MARKERS)
-                            ok_dt = latest_ok.get(hook)
-                            if is_transient and ok_dt is not None and ok_dt > ts:
-                                continue
-                            key = f"{hook}: {err}"
-                            if key not in seen:
-                                seen.add(key)
-                                hhmm = ts.astimezone(timezone.utc).strftime("%H:%MZ")
-                                recent_errors.append(f"{key} ({hhmm})")
-                except Exception:
-                    continue
+        with log_path.open("rb") as f:
+            f.seek(max(0, log_path.stat().st_size - 65536))
+            raw_lines = f.read().decode("utf-8", errors="replace").splitlines()
+        for line in raw_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                ts_str = rec.get("ts", "")
+                if ts_str:
+                    ts = _parse_utc_ts(str(ts_str))
+                    if ts is not None and ts >= cutoff:
+                        hook = rec.get("hook", "unknown")
+                        err = rec.get("error", "Error")
+                        is_transient = any(m in err for m in _TRANSIENT_ERR_MARKERS)
+                        ok_dt = latest_ok.get(hook)
+                        if is_transient and ok_dt is not None and ok_dt > ts:
+                            continue
+                        key = f"{hook}: {err}"
+                        if key not in seen:
+                            seen.add(key)
+                            hhmm = ts.astimezone(timezone.utc).strftime("%H:%MZ")
+                            recent_errors.append(f"{key} ({hhmm})")
+            except Exception:
+                continue
     except Exception as exc:
         log_hook_error("inject_context", exc, "check_recent_hook_errors")
 
@@ -439,10 +449,15 @@ def _persistent_health_notices(hb_data: dict) -> str:
     notices = ""
     if isinstance(hb_data, dict):
         if hb_data.get("canary_ok") is False:
+            canary_cmd = (
+                "python tests/test_hooks.py --canary"
+                if (_SCRIPT_DIR.parent / "tests" / "test_hooks.py").is_file()
+                else "python .agents/scripts/test_hooks.py --canary"
+            )
             notices += (
                 "[K3 CANARY FAILING]\n"
                 f"Last hook canary failed ({hb_data.get('last_canary_ts', 'unknown')}). "
-                "Run: python .agents/scripts/test_hooks.py --canary\n\n"
+                f"Run: {canary_cmd}\n\n"
             )
         drift = hb_data.get("tool_name_drift")
         if isinstance(drift, dict) and drift.get("names"):
@@ -452,6 +467,8 @@ def _persistent_health_notices(hb_data: dict) -> str:
                 f"Runtime used unknown tool names: {names} (since {drift.get('first_seen', '?')}). "
                 "Update hook matchers/parsers, then KNOWN_TOOL_NAMES in _hook_io.py and clear tool_name_drift.\n\n"
             )
+    if len(notices) > 800:
+        notices = _clip(notices.rstrip(), 798) + "\n\n"
     return notices
 
 
@@ -528,14 +545,19 @@ def _handle_heartbeat_and_drift(
             merge_heartbeat_fields(hb_path, baseline_updates)
 
         if drifted_reasons and not os.environ.get("K3_IN_CANARY"):
-            canary_script = repo_root / ".agents" / "scripts" / "test_hooks.py"
+            canary_candidates = (
+                repo_root / ".agents" / "scripts" / "test_hooks.py",
+                repo_root / "tests" / "test_hooks.py",
+                _SCRIPT_DIR.parent / "tests" / "test_hooks.py",
+            )
+            canary_script = next((c for c in canary_candidates if c.exists()), None)
             canary_failed = False
-            if canary_script.exists():
+            if canary_script is not None:
                 canary_env = os.environ.copy()
                 canary_env["K3_IN_CANARY"] = "1"
                 try:
                     proc = subprocess.run(
-                        [sys.executable, str(canary_script), "--canary"],
+                        [sys.executable, str(canary_script), "--canary", "--update-heartbeat"],
                         capture_output=True,
                         text=True,
                         timeout=3.5,
@@ -592,10 +614,11 @@ def generate_injection(payload: dict) -> dict:
     )
     if _HOOK_IO_IMPORT_ERROR:
         # All hooks are running on degraded local fallbacks (no heartbeat, no error sink)
+        hook_io_path = _SCRIPT_DIR / "_hook_io.py"
         drift_and_staleness = (
             "[K3 HOOK MODULE BROKEN]\n"
             f"_hook_io.py failed to import ({_clip(_HOOK_IO_IMPORT_ERROR, 120)}). "
-            "Hooks run on fallbacks; run python -m py_compile .agents/plugins/k3-governance/scripts/_hook_io.py\n\n"
+            f"Hooks run on fallbacks; run python -m py_compile {hook_io_path}\n\n"
         ) + drift_and_staleness
 
     # 2. Check recent hook errors (A2.2)
@@ -657,7 +680,7 @@ def main():
             return
 
         payload = json.loads(raw_input)
-        result = generate_injection(payload)
+        result = generate_injection(payload) if isinstance(payload, dict) else {"injectSteps": []}
         print(json.dumps(result))
     except Exception as exc:
         log_hook_error("inject_context", exc, "main")

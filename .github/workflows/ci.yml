@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     strategy:
@@ -12,19 +15,23 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install runtime test deps
-        run: pip install numpy detect-secrets
+        run: pip install numpy==2.5.5 detect-secrets==1.5.0
       - name: Py-compile all scripts & tests
         run: python -m compileall -q scripts tests skills
+      - name: Validate plugin.json & hooks.json schemas
+        run: python -c "import json, pathlib; p=json.loads(pathlib.Path('plugin.json').read_text('utf-8')); h=json.loads(pathlib.Path('hooks.json').read_text('utf-8')); ok_events={'PreToolUse','PostToolUse','PreInvocation','PostInvocation','Stop','SessionStart'}; bad=[f'{k}:{e}' for k,v in h.items() if not isinstance(v,dict) for e in v if e not in ok_events]; assert p.get('name') and p.get('version'), 'plugin.json missing name/version'; assert not bad, f'invalid events: {bad}'; cmds=[hk['command'] for v in h.values() for entries in v.values() for ent in entries for hk in (ent.get('hooks') or [ent])]; missing=[c for c in cmds if not pathlib.Path(c.split()[1]).is_file()]; assert not missing, f'missing hook script(s): {missing}'; assert len(cmds)==len(h)==9, f'expected 9 hook scripts, got cmds={len(cmds)} hooks={len(h)}'; print(f'Manifest & hooks.json OK ({len(cmds)}/{len(h)} scripts)')"
       - name: Run full offline hook contract suite
         run: python tests/test_hooks.py
       - name: Run fast canary replay suite
         run: python tests/test_hooks.py --canary
-      - name: Run source-grounded claims verifier
-        run: python scripts/verify_claims.py examples/sample.claims.json
-      - name: Run secret scan (detect-secrets)
-        run: python -c "import subprocess, sys; files = subprocess.check_output(['git', 'ls-files'], text=True).splitlines(); sys.exit(subprocess.call(['detect-secrets-hook', *files]))"
+      - name: Run source-grounded claims verifier (positive + negative)
+        run: |
+          python scripts/verify_claims.py examples/sample.claims.json
+          python -c "import json, pathlib, subprocess, sys, tempfile; d=pathlib.Path(tempfile.mkdtemp()); (d/'s.md').write_text('hello source',encoding='utf-8'); (d/'d.md').write_text('bad doc',encoding='utf-8'); (d/'c.json').write_text(json.dumps({'sources':{'s':'s.md'},'docs':{'d':'d.md'},'claims':[{'id':'neg','doc':'d','source':'s','doc_text':'missing','quote':'hello source'}]}),encoding='utf-8'); rc=subprocess.call([sys.executable,'scripts/verify_claims.py',str(d/'c.json')]); assert rc==1, f'expected rc=1 got {rc}'; print('verify_claims negative check OK')"
+      - name: Run secret scan (detect-secrets, chunked)
+        run: python -c "import subprocess, sys; files = subprocess.check_output(['git', 'ls-files'], text=True).splitlines(); rc = 0; [rc := rc or subprocess.call(['detect-secrets-hook', *files[i:i+50]]) for i in range(0, len(files), 50)]; sys.exit(rc)"
